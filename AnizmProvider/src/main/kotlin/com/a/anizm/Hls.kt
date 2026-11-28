@@ -77,6 +77,42 @@ internal object Hls {
         return if (kept) out.joinToString("\n") else null
     }
 
+    /**
+     * v57: the master with the media playlists in [replace] (resolved address -> new address) swapped
+     * for their new addresses: variant URI lines and URI="…" attributes (the audio group). Everything
+     * else is left as it is.
+     */
+    fun withUris(master: String, masterUrl: String, replace: Map<String, String>): String {
+        if (replace.isEmpty()) return master
+        return master.lines().joinToString("\n") { line ->
+            val l = line.trim()
+            when {
+                l.isEmpty() -> line
+                l.startsWith("#") -> uriAttrRe.replace(line) { m -> replace[resolve(masterUrl, m.groupValues[1])]?.let { "URI=\"$it\"" } ?: m.value }
+                else -> replace[resolve(masterUrl, l)] ?: line
+            }
+        }
+    }
+    private val uriAttrRe = Regex("""URI="([^"]+)"""")
+
+    /**
+     * v57: the container a file's first bytes announce, or null for anything the app's player can't
+     * open (it fails those with 3003, "container unsupported"). An HTML page counts as null too.
+     */
+    fun containerOf(b: ByteArray): String? {
+        fun at(i: Int, s: String) = b.size >= i + s.length && s.indices.all { b[i + it] == s[it].code.toByte() }
+        return when {
+            b.size >= 8 && isMp4Box(b, 4) -> "mp4"
+            b.size >= 4 && (b[0].toInt() and 0xff) == 0x1A && (b[1].toInt() and 0xff) == 0x45 && (b[2].toInt() and 0xff) == 0xDF && (b[3].toInt() and 0xff) == 0xA3 -> "mkv"
+            b.size > 376 && b[0] == 0x47.toByte() && b[188] == 0x47.toByte() && b[376] == 0x47.toByte() -> "ts"
+            at(0, "RIFF") && at(8, "AVI ") -> "avi"
+            at(0, "FLV") -> "flv"
+            at(0, "OggS") -> "ogg"
+            b.size >= 4 && b[0] == 0.toByte() && b[1] == 0.toByte() && b[2] == 1.toByte() && (b[3].toInt() and 0xff) == 0xBA -> "mpeg-ps"
+            else -> null
+        }
+    }
+
     /** One media segment: where the playlist puts it, its line, and what the playlist says about it. */
     class Seg(val dur: Double, val start: Double, val line: Int, val url: String, val byteLen: Long?, val marked: Boolean)
     class Media(val lines: List<String>, val segs: List<Seg>, val hasByteRange: Boolean, val hasMap: Boolean) {

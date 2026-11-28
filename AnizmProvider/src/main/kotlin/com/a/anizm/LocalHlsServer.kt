@@ -28,7 +28,8 @@ internal class LocalHlsServer(
         try { kotlinx.coroutines.runBlocking { app.get(u, headers = h, timeout = 10L) } } catch (_: Exception) { null } },
 ) {
     private class Entry(val url: String, val query: String, val headers: Map<String, String>, val created: Long,
-                        val strip: Boolean = false, val token: TokenState? = null, val beat: Heartbeat? = null) {
+                        val strip: Boolean = false, val token: TokenState? = null, val beat: Heartbeat? = null,
+                        val renewal: Renewal? = null) {
         // Hosts this entry's playlist names; /seg/ only fetches from these (v48).
         val hosts: MutableSet<String> = java.util.Collections.newSetFromMap(java.util.concurrent.ConcurrentHashMap<String, Boolean>())
     }
@@ -99,6 +100,71 @@ internal class LocalHlsServer(
             } catch (e: Exception) { log("hls-proxy: token refresh failed: ${e.message?.take(80)}") }
         }
     }
+    /**
+     * v57: segment addresses renewed during playback (Aincrad). The player's playlist copies send every
+     * segment here and it is redirected to the current address for that position, so the video itself
+     * goes from the host to the player directly. When the player asks for the same segment again within
+     * 20 s, that is its retry after a failed download (an expired link or session, a host gone bad):
+     * [fetchFresh] gets a fresh link (rendition id -> segment addresses, and the headers that go with
+     * them) and the retry goes to the fresh address. At most one renewal a minute.
+     */
+    class Renewal(initial: Map<String, List<String>>, private val linkHeaders: Map<String, String>,
+                  private val fetchFresh: () -> Pair<Map<String, List<String>>, Map<String, String>>?) {
+        private val created = System.currentTimeMillis()
+        @Volatile private var current: Map<String, List<String>> = initial
+        // Set when a renewal came with a different session cookie: the player still sends the one it was
+        // given, so from then on the segments pass through here with the fresh one.
+        @Volatile var relayHeaders: Map<String, String>? = null
+        private val where: Map<String, Pair<String, Int>> = initial.flatMap { (id, l) -> l.mapIndexed { i, u -> u to (id to i) } }.toMap()
+        private val recent = java.util.concurrent.ConcurrentHashMap<String, Long>()
+        @Volatile private var lastRenew = 0L
+        @Volatile private var renewals = 0
+
+        /** The current address for the segment the player's copy lists as [orig]. */
+        fun locate(orig: String): String = where[orig]?.let { (id, i) -> current[id]?.getOrNull(i) } ?: orig
+
+        /** Every segment request comes through here; a repeat of a recent one renews. */
+        fun onRequest(orig: String, log: (String) -> Unit) {
+            val (id, i) = where[orig] ?: return
+            // Any video quality counts as the same position: the player may switch quality when one fails.
+            val slot = (if (id.startsWith("v")) "v" else id) + ":" + i
+            val now = System.currentTimeMillis()
+            val prev = recent.put(slot, now)
+            if (recent.size > 200) recent.entries.removeAll { now - it.value > 60_000L }
+            if (prev != null && now - prev < 20_000L)
+                renew("segment $i of $id asked for again after %.1f s (the player's retry: its download failed)".format(java.util.Locale.US, (now - prev) / 1000.0), log)
+        }
+
+        /** Fetches a fresh link unless one was fetched in the last minute; true when the addresses or the cookie changed. */
+        fun renew(why: String, log: (String) -> Unit): Boolean = synchronized(this) {
+            val now = System.currentTimeMillis()
+            if (now - lastRenew < 60_000L) return false
+            lastRenew = now
+            log("hls-proxy: $why, ${(now - created) / 60_000} min after the links were loaded — fetching a fresh link")
+            val fresh = try { fetchFresh() } catch (e: Exception) { log("hls-proxy: renewal failed: ${e.javaClass.simpleName}"); null }
+                ?: run { log("hls-proxy: no fresh link this time"); return false }
+            val next = HashMap(current)
+            var changed = 0; var same = 0
+            for ((id, old) in current) {
+                val n = fresh.first[id]
+                when {
+                    n == null -> log("hls-proxy: the fresh link has no $id playlist — kept the old one")
+                    n.size != old.size -> log("hls-proxy: the fresh $id playlist has ${n.size} segments, not ${old.size} (a different upload) — kept the old one")
+                    n == old -> same++
+                    else -> { next[id] = n; changed++ }
+                }
+            }
+            current = next
+            val newCookie = fresh.second["Cookie"] != linkHeaders["Cookie"]
+            relayHeaders = if (newCookie) fresh.second else null
+            renewals++
+            log("hls-proxy: renewal #$renewals: $changed playlist(s) with new segment addresses, $same unchanged" +
+                (if (newCookie) "; new session cookie, so segments now pass through here with it" else "") +
+                (if (changed == 0 && !newCookie) " — the link is the same, so the failure is on the host's side" else ""))
+            changed > 0 || newCookie
+        }
+    }
+
     private val entries = java.util.concurrent.ConcurrentHashMap<String, Entry>()
     @Volatile private var socket: java.net.ServerSocket? = null
     private val uriAttrRe = Regex("""URI="([^"]+)"""")
@@ -108,12 +174,12 @@ internal class LocalHlsServer(
     // an episode used to add a new entry (and a new 75-150 KB copy, kept 6 h), and handed the app a
     // different URL for the same stream, which it then listed twice.
     private val byContent = java.util.concurrent.ConcurrentHashMap<String, String>() // url + text hash -> key
-    private val maxEntries = 48
+    private val maxEntries = 96 // v57: 48 before; an Aincrad link now takes three (master, video, audio)
 
     /** Returns the local URL for this playlist, or null if the server could not start. */
     @Synchronized
     fun register(url: String, query: String, headers: Map<String, String>, cachedText: String? = null, stripSegments: Boolean = false,
-                 token: TokenState? = null, beat: Heartbeat? = null): String? {
+                 token: TokenState? = null, beat: Heartbeat? = null, renewal: Renewal? = null): String? {
         val port = ensureStarted() ?: return null
         val now = System.currentTimeMillis()
         entries.entries.removeAll { now - it.value.created > entryTtlMs }
@@ -122,7 +188,7 @@ internal class LocalHlsServer(
         // absolute addresses (Beta: its /m3/<token> address changes, its text doesn't) is the same stream.
         val relative = text?.lineSequence()?.map { it.trim() }?.any { it.isNotEmpty() && !it.startsWith("#") && !it.startsWith("http") } == true ||
             text?.contains("URI=\"/") == true
-        val contentKey = if (text != null && token == null && beat == null)
+        val contentKey = if (text != null && token == null && beat == null && renewal == null)
             "${if (relative) url.substringBefore('?') else ""}|$query|$stripSegments|${text.hashCode()}|${text.length}|${headers.hashCode()}" else null
         contentKey?.let { ck -> byContent[ck]?.takeIf { entries.containsKey(it) }?.let { return "http://127.0.0.1:$port/hls/$it.m3u8" } }
         // Oldest out first when there are many (a long session of episodes).
@@ -130,13 +196,47 @@ internal class LocalHlsServer(
         rewritten.keys.retainAll(entries.keys)
         byContent.values.retainAll(entries.keys)
         val key = java.util.UUID.randomUUID().toString().replace("-", "").take(16)
-        val entry = Entry(url, query, headers, now, strip = stripSegments, token = token, beat = beat)
+        val entry = Entry(url, query, headers, now, strip = stripSegments, token = token, beat = beat, renewal = renewal)
         entries[key] = entry
         // A copy in hand is rewritten here, once, and only the result is kept.
         text?.let { rewritten[key] = rewrite(it, entry, key, port).toByteArray(Charsets.UTF_8) }
         contentKey?.let { byContent[it] = key }
         return "http://127.0.0.1:$port/hls/$key.m3u8"
     }
+
+    /**
+     * v57: one file passed through to the player (Drive's original upload). Every request the player
+     * makes (with its Range) goes to [url] with [headers]; an answer that isn't the video (Google's
+     * HTML pages come back as 200 text/html, which the player fails with 3003) is logged, and [refresh]
+     * is asked once for a fresh link, given what was answered.
+     */
+    class FileSource(@Volatile var url: String, @Volatile var headers: Map<String, String>,
+                     val refresh: ((String) -> Pair<String, Map<String, String>>?)? = null) {
+        @Volatile var created = System.currentTimeMillis()
+        @Volatile var served = false
+    }
+    private val files = java.util.concurrent.ConcurrentHashMap<String, FileSource>()
+
+    /** The local address for [id]'s file (the same one each time, so a repeat load lists the same link), or null. */
+    fun registerFile(id: String, src: FileSource): String? {
+        val port = ensureStarted() ?: return null
+        val now = System.currentTimeMillis()
+        files.entries.removeAll { now - it.value.created > entryTtlMs }
+        val key = java.util.UUID.nameUUIDFromBytes(id.toByteArray(Charsets.UTF_8)).toString().replace("-", "").take(16)
+        files[key] = src
+        return "http://127.0.0.1:$port/file/$key"
+    }
+
+    /** v57: whether a local playlist address, and every local playlist it lists, is still served (old ones are dropped). */
+    fun has(localUrl: String): Boolean {
+        val port = socket?.takeIf { !it.isClosed }?.localPort ?: return false
+        if (!localUrl.startsWith("http://127.0.0.1:$port/hls/")) return false
+        val key = localUrl.substringAfter("/hls/").substringBefore('.')
+        if (!entries.containsKey(key)) return false
+        val body = rewritten[key]?.toString(Charsets.UTF_8) ?: return true
+        return localListRe.findAll(body).all { entries.containsKey(it.groupValues[1]) }
+    }
+    private val localListRe = Regex("""127\.0\.0\.1:\d+/hls/([0-9a-f]{16})\.m3u8""")
 
     // Pooled threads: idle ones are reused and dropped after 60 s. v48: at most 16 at once (it was
     // unbounded); a player asks for a handful of things at a time, and a request beyond that is refused
@@ -171,10 +271,23 @@ internal class LocalHlsServer(
                 try { sock.tcpNoDelay = true } catch (_: Exception) {}
                 val input = sock.getInputStream().bufferedReader(Charsets.ISO_8859_1)
                 val requestLine = input.readLine() ?: return
-                while (true) { val l = input.readLine() ?: break; if (l.isEmpty()) break }
+                var range: String? = null
+                while (true) {
+                    val l = input.readLine() ?: break; if (l.isEmpty()) break
+                    if (l.startsWith("range:", ignoreCase = true)) range = l.substringAfter(':').trim()
+                }
                 val parts = requestLine.split(' ')
                 val method = parts.getOrNull(0) ?: ""
                 val target = parts.getOrNull(1) ?: ""
+                if (target.startsWith("/file/")) {
+                    val src = files[target.substringAfter("/file/").substringBefore('?').substringBefore('/')]
+                    if (src == null) {
+                        sock.getOutputStream().write("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray(Charsets.ISO_8859_1))
+                        return
+                    }
+                    serveFile(src, method, range, sock.getOutputStream())
+                    return
+                }
                 val isSeg = target.startsWith("/seg/")
                 val key = (if (isSeg) target.substringAfter("/seg/", "") else target.substringAfter("/hls/", ""))
                     .substringBefore('.').substringBefore('?').substringBefore('/')
@@ -201,9 +314,14 @@ internal class LocalHlsServer(
                     // v35: tokenised streams: send the player straight to the host with the current token.
                     // v41: streams with a playing signal come through here too (so it knows they are
                     // playing) and are sent on unchanged.
-                    if (!entry.strip) {
+                    // v57: renewable segments (Aincrad): redirected to the current address, or passed through
+                    // here once a renewal brought a session cookie the player doesn't have.
+                    val rn = entry.renewal
+                    rn?.onRequest(segUrl, log)
+                    val relay = rn?.relayHeaders
+                    if (!entry.strip && relay == null) {
                         val t = entry.token
-                        val loc = if (t != null) { ensureFresh(t); segUrl.substringBefore('?') + "?" + t.query } else segUrl
+                        val loc = if (t != null) { ensureFresh(t); segUrl.substringBefore('?') + "?" + t.query } else rn?.locate(segUrl) ?: segUrl
                         out.write(("HTTP/1.1 302 Found\r\nLocation: $loc\r\nContent-Length: 0\r\nCache-Control: no-store\r\n" +
                             "Connection: close\r\n\r\n").toByteArray(Charsets.ISO_8859_1))
                         out.flush(); return
@@ -220,12 +338,16 @@ internal class LocalHlsServer(
                     // v40: one retry on a network error or a 5xx/429 from the CDN, so a single hiccup
                     // doesn't reach the player as a failed segment.
                     var r: NiceResponse? = null
-                    for (attempt in 0 until 2) {
-                        r = try { kotlinx.coroutines.runBlocking { kotlinx.coroutines.withTimeoutOrNull(segmentStartTimeoutMs) { app.get(segUrl, headers = entry.headers, timeout = 0L) } } } catch (e: Exception) { null }
+                    for (attempt in 0 until 3) {
+                        val fetchUrl = rn?.locate(segUrl) ?: segUrl
+                        r = try { kotlinx.coroutines.runBlocking { kotlinx.coroutines.withTimeoutOrNull(segmentStartTimeoutMs) { app.get(fetchUrl, headers = rn?.relayHeaders ?: entry.headers, timeout = 0L) } } } catch (e: Exception) { null }
                         val code = r?.code ?: 0
-                        if (code in 200..299 || (code in 400..499 && code != 429) || attempt == 1) break
+                        if (code in 200..299) break
+                        // v57: a renewable segment that fails here gets one fresh link before the player hears of it.
+                        val renewed = attempt < 2 && rn != null && code in 400..499 && code != 429 && rn.renew("segment answered http $code", log)
+                        if (!renewed && ((code in 400..499 && code != 429) || attempt >= 1)) break
                         r?.closeQuietly()
-                        Thread.sleep(400)
+                        if (!renewed) Thread.sleep(400)
                     }
                     val src = try { r?.okhttpResponse?.body?.byteStream() } catch (_: Exception) { null }
                     if (r == null || r.code !in 200..299 || src == null) {
@@ -289,6 +411,76 @@ internal class LocalHlsServer(
         } catch (e: Exception) { log("hls-proxy: ${e.javaClass.simpleName}: ${e.message}") }
     }
 
+    /** v57: one player request for a [FileSource], passed on to the host and its answer streamed back. */
+    private fun serveFile(src: FileSource, method: String, range: String?, out: java.io.OutputStream) {
+        val iso = Charsets.ISO_8859_1
+        fun fail() { out.write("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray(iso)); out.flush() }
+        // Upstream always ranged ("bytes=0-" when the player asked for the whole file): ranged reads are
+        // what the resolve checked, and the answer then carries the file's full size.
+        val want = range ?: "bytes=0-"
+        var refreshed = false
+        while (true) {
+            val r = try {
+                kotlinx.coroutines.runBlocking { kotlinx.coroutines.withTimeoutOrNull(segmentStartTimeoutMs) { app.get(src.url, headers = src.headers + mapOf("Range" to want), timeout = 0L) } }
+            } catch (e: Exception) { log("drive-proxy: request failed: ${e.javaClass.simpleName}: ${e.message?.take(80)}"); null }
+            if (r == null) { fail(); return }
+            val body = try { r.okhttpResponse.body?.byteStream() } catch (_: Exception) { null }
+            fun readSome(max: Int): ByteArray {
+                val b = ByteArray(max); var n = 0
+                try { while (body != null && n < max) { val k = body.read(b, n, max - n); if (k < 0) break; n += k } } catch (_: Exception) {}
+                return b.copyOf(n)
+            }
+            val first = readSome(16)
+            val ct = r.headers["Content-Type"].orEmpty()
+            val isPage = ct.contains("html", true) || ct.startsWith("text/", true) || String(first, iso).trimStart().startsWith("<")
+            if (r.code !in 200..299 || isPage || body == null || first.isEmpty()) {
+                val page = String(first + readSome(4096), Charsets.UTF_8)
+                r.closeQuietly()
+                val what = "http ${r.code}, ${ct.ifEmpty { "no type" }}"
+                log("drive-proxy: the player's request ($want) got $what instead of the video: ${page.replace(Regex("\\s+"), " ").take(200)}")
+                val fresh = if (refreshed) null else { refreshed = true; try { src.refresh?.invoke("$what\n$page") } catch (_: Exception) { null } }
+                if (fresh != null) { src.url = fresh.first; src.headers = fresh.second; log("drive-proxy: retrying with a freshly resolved link"); continue }
+                fail(); return
+            }
+            val upRange = r.headers["Content-Range"]
+            val total = upRange?.substringAfterLast('/')?.trim()?.toLongOrNull()
+            val head = StringBuilder()
+            if (range == null && r.code == 206 && upRange?.startsWith("bytes 0-") == true && total != null) {
+                // The player asked for the whole file, so it gets the answer to that.
+                head.append("HTTP/1.1 200 OK\r\nContent-Length: $total\r\n")
+            } else {
+                head.append("HTTP/1.1 ${r.code} ${if (r.code == 206) "Partial Content" else "OK"}\r\n")
+                r.headers["Content-Length"]?.let { head.append("Content-Length: $it\r\n") }
+                upRange?.let { head.append("Content-Range: $it\r\n") }
+            }
+            head.append("Content-Type: ${ct.ifEmpty { "application/octet-stream" }}\r\nAccept-Ranges: bytes\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n")
+            if (!src.served) { src.served = true; log("drive-proxy: original file streaming (http ${r.code}, $ct, ${upRange ?: r.headers["Content-Length"] ?: "?"})") }
+            // Closed when the host sends nothing for segmentStallTimeoutMs; not while the player is
+            // simply not reading (its buffer is full), so a paused video keeps its connection.
+            val progress = java.util.concurrent.atomic.AtomicLong(System.currentTimeMillis())
+            val writing = java.util.concurrent.atomic.AtomicBoolean(false)
+            val stall = stallWatch.scheduleWithFixedDelay({
+                if (!writing.get() && System.currentTimeMillis() - progress.get() > segmentStallTimeoutMs) {
+                    log("drive-proxy: the host stopped sending, closing the connection"); r.closeQuietly()
+                }
+            }, 5, 5, java.util.concurrent.TimeUnit.SECONDS)
+            try {
+                out.write(head.toString().toByteArray(iso))
+                if (method != "HEAD") {
+                    out.write(first)
+                    val buf = ByteArray(65_536)
+                    while (true) {
+                        val n = body.read(buf); if (n < 0) break
+                        writing.set(true); out.write(buf, 0, n); writing.set(false)
+                        progress.set(System.currentTimeMillis())
+                    }
+                }
+                out.flush()
+            } finally { stall.cancel(false); r.closeQuietly() }
+            return
+        }
+    }
+
     private fun tokenised(ref: String, entry: Entry): String {
         val abs = try { java.net.URI(entry.url).resolve(ref.trim()).toString() } catch (_: Exception) { ref.trim() }
         // v49: the same parser /seg/ checks with, so the two can't read a host differently.
@@ -313,7 +505,7 @@ internal class LocalHlsServer(
             line.startsWith("#") -> uriAttrRe.replace(line) { m -> "URI=\"${tokenised(m.groupValues[1], entry)}\"" }
             // v35: disguised segments come back through here to be cut down to the real media;
             // tokenised ones come back to be redirected with a fresh token.
-            entry.strip || entry.token != null || entry.beat != null -> "http://127.0.0.1:$port/seg/$key?u=" + java.net.URLEncoder.encode(tokenised(line, entry), "UTF-8")
+            entry.strip || entry.token != null || entry.beat != null || entry.renewal != null -> "http://127.0.0.1:$port/seg/$key?u=" + java.net.URLEncoder.encode(tokenised(line, entry), "UTF-8")
             else -> tokenised(line, entry)
         }
     }

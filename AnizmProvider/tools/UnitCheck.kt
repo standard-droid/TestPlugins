@@ -87,6 +87,20 @@ fun main() {
         top != null && top.contains("TYPE=AUDIO") && top.contains("/m3/v1.A1080") && !top.contains("A360") && top.lines().count { it.startsWith("#EXT-X-STREAM-INF") } == 1, top)
     check("top-only master: null when the variant isn't listed",
         Hls.topOnlyMaster(aincrad, "https://player.example.com/cdn/hls/x/master.txt", av.first().copy(url = "https://elsewhere/x")) == null)
+    val swapped = Hls.withUris(top!!, "https://player.example.com/cdn/hls/x/master.txt", mapOf(
+        "https://player.example.com/m3/v1.A1080" to "http://127.0.0.1:1/hls/v.m3u8",
+        "https://player.example.com/m3/v1.AUDIO" to "http://127.0.0.1:1/hls/a.m3u8"))
+    check("withUris swaps the variant and the audio group's playlist",
+        swapped.contains("\nhttp://127.0.0.1:1/hls/v.m3u8") && swapped.contains("URI=\"http://127.0.0.1:1/hls/a.m3u8\"") &&
+            !swapped.contains("/m3/v1.") && swapped.lines().size == top.lines().size, swapped)
+    check("withUris leaves addresses it wasn't given alone", Hls.withUris(aincrad, "https://player.example.com/cdn/hls/x/master.txt",
+        mapOf("https://player.example.com/m3/v1.A360" to "L")).let { it.contains("\nL") && it.contains("/m3/v1.A1080") && it.contains("v1.AUDIO") })
+
+    section("Containers")
+    check("MP4 by its ftyp box", Hls.containerOf(byteArrayOf(0, 0, 0, 0x20) + "ftypisom".toByteArray()) == "mp4")
+    check("Matroska by its EBML id", Hls.containerOf(byteArrayOf(0x1A, 0x45, 0xDF.toByte(), 0xA3.toByte(), 1, 0, 0, 0)) == "mkv")
+    check("an HTML page is no container", Hls.containerOf("<!DOCTYPE html><html><head><title>Google Drive".toByteArray()) == null)
+    check("a RAR archive is no container", Hls.containerOf("Rar!\u001a\u0007\u0001\u0000".toByteArray()) == null)
 
     val odd = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=900000,AVERAGE-BANDWIDTH=700000,RESOLUTION=1280x720\n#EXT-X-SOMETHING:1\n\nlow.m3u8\n" +
         "#EXT-X-STREAM-INF:BANDWIDTH=2500000,RESOLUTION=1280x720\nhigh.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=100\nnores.m3u8\n"
