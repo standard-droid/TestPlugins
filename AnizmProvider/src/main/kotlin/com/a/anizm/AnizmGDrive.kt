@@ -30,10 +30,23 @@ internal suspend fun AnizmProvider.processGDrive(embed: String, label: String, c
     val cleanLabel = cleanDisplayName(label)
     // v56: the uploaded file itself, as "<label> Original <height>p [size]". Google's streams are its own
     // re-encodes, far smaller than the upload (Kusuriya S3 E7: 1080p stream 184 MB, about 1 Mbps).
-    suspend fun emitOriginal(res: GDriveResolution) =
+    // v57: played through the local server (not when casting: the receiver can't reach it). Given the
+    // download link directly, the player failed with 3003 ("container unsupported", 2026-11-28): one of
+    // its requests got one of Google's HTML pages instead of the file. Now each request is checked, what
+    // Google answered is logged, and the link is resolved again once.
+    suspend fun emitOriginal(res: GDriveResolution) {
+        val ref = mapOf("Referer" to "https://drive.google.com/")
+        val local = if (isCastingLoad()) null else localHls.registerFile("gd:$fileId", LocalHlsServer.FileSource(res.url, res.headers + ref) { answer ->
+            if (htmlTitleRe.find(answer)?.groupValues?.get(1)?.contains("quota", ignoreCase = true) == true) {
+                gdriveQuotaUntil[fileId] = System.currentTimeMillis() + gdriveQuotaBackoffMs
+                logW("gdrive: $fileId is over its download quota — the original can't play for now; the stream links can")
+                null
+            } else runBlocking { driveOriginalCache.remove(fileId); driveOriginal(fileId) }?.let { it.url to it.headers + ref }
+        })
         callback(newExtractorLink(source = cleanLabel, name = "$cleanLabel Original" + (res.height?.let { " ${it}p" } ?: "") + formatSize(res.sizeBytes),
-            url = res.url, type = ExtractorLinkType.VIDEO) {
+            url = local ?: res.url, type = ExtractorLinkType.VIDEO) {
             quality = res.height ?: Qualities.Unknown.value; referer = "https://drive.google.com/"; headers = res.headers })
+    }
     if (streams.isNotEmpty()) {
         for (st in streams) callback(newExtractorLink(source = cleanLabel, name = "$cleanLabel ${st.height}p" + formatSize(st.sizeBytes),
             url = st.url, type = ExtractorLinkType.VIDEO) {
@@ -148,7 +161,8 @@ internal suspend fun AnizmProvider.gdriveReusable(res: GDriveResolution, fileId:
         // (which is what counts against the file's quota) only to read its first bytes.
         val r = app.get(res.url, headers = res.headers + mapOf("Range" to "bytes=0-511"), timeout = 15)
         val ct = r.headers["Content-Type"] ?: "?"
-        val head = try { r.okhttpResponse.body?.byteStream()?.use { s -> ByteArray(512).let { b -> b.copyOf(s.read(b).coerceAtLeast(0)) } } } catch (_: Exception) { null } ?: ByteArray(0)
+        val head = try { r.okhttpResponse.body?.byteStream()?.use { s -> ByteArray(512).let { b ->
+            var n = 0; while (n < b.size) { val k = s.read(b, n, b.size - n); if (k < 0) break; n += k }; b.copyOf(n) } } } catch (_: Exception) { null } ?: ByteArray(0)
         r.closeQuietly()
         val html = ct.contains("text/html", true) || String(head, Charsets.ISO_8859_1).trimStart().startsWith("<")
         if (html || r.code !in 200..299) {
@@ -158,9 +172,14 @@ internal suspend fun AnizmProvider.gdriveReusable(res: GDriveResolution, fileId:
             if (title?.contains("quota", ignoreCase = true) == true || page.contains("Quota exceeded", ignoreCase = true))
                 gdriveQuotaUntil[fileId] = System.currentTimeMillis() + gdriveQuotaBackoffMs
             false
+        } else if (head.size >= 16 && Hls.containerOf(head) == null) {
+            // v57: a file, but not one the app's player can open (it would fail with 3003): not listed.
+            logW("gdrive: original file of $fileId is not a video container the player can open " +
+                "(http ${r.code}, $ct, magic ${head.take(8).joinToString("") { "%02x".format(it) }} '${String(head.copyOf(8), Charsets.ISO_8859_1).filter { it in ' '..'~' }}') — not listed")
+            false
         } else {
             log("gdrive: second request ok (http ${r.code}, $ct, ${r.headers["Content-Range"] ?: r.headers["Content-Length"] ?: "?"}, " +
-                "magic ${head.take(8).joinToString("") { "%02x".format(it) }})")
+                "${Hls.containerOf(head) ?: "?"}, magic ${head.take(8).joinToString("") { "%02x".format(it) }})")
             true
         }
     } catch (e: kotlinx.coroutines.CancellationException) { throw e }

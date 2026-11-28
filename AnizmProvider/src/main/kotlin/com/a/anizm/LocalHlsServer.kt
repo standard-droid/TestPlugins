@@ -138,6 +138,29 @@ internal class LocalHlsServer(
         return "http://127.0.0.1:$port/hls/$key.m3u8"
     }
 
+    /**
+     * v57: one file passed through to the player (Drive's original upload). Every request the player
+     * makes (with its Range) goes to [url] with [headers]; an answer that isn't the video (Google's
+     * HTML pages come back as 200 text/html, which the player fails with 3003) is logged, and [refresh]
+     * is asked once for a fresh link, given what was answered.
+     */
+    class FileSource(@Volatile var url: String, @Volatile var headers: Map<String, String>,
+                     val refresh: ((String) -> Pair<String, Map<String, String>>?)? = null) {
+        @Volatile var created = System.currentTimeMillis()
+        @Volatile var served = false
+    }
+    private val files = java.util.concurrent.ConcurrentHashMap<String, FileSource>()
+
+    /** The local address for [id]'s file (the same one each time, so a repeat load lists the same link), or null. */
+    fun registerFile(id: String, src: FileSource): String? {
+        val port = ensureStarted() ?: return null
+        val now = System.currentTimeMillis()
+        files.entries.removeAll { now - it.value.created > entryTtlMs }
+        val key = java.util.UUID.nameUUIDFromBytes(id.toByteArray(Charsets.UTF_8)).toString().replace("-", "").take(16)
+        files[key] = src
+        return "http://127.0.0.1:$port/file/$key"
+    }
+
     // Pooled threads: idle ones are reused and dropped after 60 s. v48: at most 16 at once (it was
     // unbounded); a player asks for a handful of things at a time, and a request beyond that is refused
     // rather than left to pile up threads on a TV box.
@@ -171,10 +194,23 @@ internal class LocalHlsServer(
                 try { sock.tcpNoDelay = true } catch (_: Exception) {}
                 val input = sock.getInputStream().bufferedReader(Charsets.ISO_8859_1)
                 val requestLine = input.readLine() ?: return
-                while (true) { val l = input.readLine() ?: break; if (l.isEmpty()) break }
+                var range: String? = null
+                while (true) {
+                    val l = input.readLine() ?: break; if (l.isEmpty()) break
+                    if (l.startsWith("range:", ignoreCase = true)) range = l.substringAfter(':').trim()
+                }
                 val parts = requestLine.split(' ')
                 val method = parts.getOrNull(0) ?: ""
                 val target = parts.getOrNull(1) ?: ""
+                if (target.startsWith("/file/")) {
+                    val src = files[target.substringAfter("/file/").substringBefore('?').substringBefore('/')]
+                    if (src == null) {
+                        sock.getOutputStream().write("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray(Charsets.ISO_8859_1))
+                        return
+                    }
+                    serveFile(src, method, range, sock.getOutputStream())
+                    return
+                }
                 val isSeg = target.startsWith("/seg/")
                 val key = (if (isSeg) target.substringAfter("/seg/", "") else target.substringAfter("/hls/", ""))
                     .substringBefore('.').substringBefore('?').substringBefore('/')
@@ -287,6 +323,76 @@ internal class LocalHlsServer(
         } catch (e: java.net.SocketException) {
             // The player closed the connection (seek, quality switch): routine, not an error.
         } catch (e: Exception) { log("hls-proxy: ${e.javaClass.simpleName}: ${e.message}") }
+    }
+
+    /** v57: one player request for a [FileSource], passed on to the host and its answer streamed back. */
+    private fun serveFile(src: FileSource, method: String, range: String?, out: java.io.OutputStream) {
+        val iso = Charsets.ISO_8859_1
+        fun fail() { out.write("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray(iso)); out.flush() }
+        // Upstream always ranged ("bytes=0-" when the player asked for the whole file): ranged reads are
+        // what the resolve checked, and the answer then carries the file's full size.
+        val want = range ?: "bytes=0-"
+        var refreshed = false
+        while (true) {
+            val r = try {
+                kotlinx.coroutines.runBlocking { kotlinx.coroutines.withTimeoutOrNull(segmentStartTimeoutMs) { app.get(src.url, headers = src.headers + mapOf("Range" to want), timeout = 0L) } }
+            } catch (e: Exception) { log("drive-proxy: request failed: ${e.javaClass.simpleName}: ${e.message?.take(80)}"); null }
+            if (r == null) { fail(); return }
+            val body = try { r.okhttpResponse.body?.byteStream() } catch (_: Exception) { null }
+            fun readSome(max: Int): ByteArray {
+                val b = ByteArray(max); var n = 0
+                try { while (body != null && n < max) { val k = body.read(b, n, max - n); if (k < 0) break; n += k } } catch (_: Exception) {}
+                return b.copyOf(n)
+            }
+            val first = readSome(16)
+            val ct = r.headers["Content-Type"].orEmpty()
+            val isPage = ct.contains("html", true) || ct.startsWith("text/", true) || String(first, iso).trimStart().startsWith("<")
+            if (r.code !in 200..299 || isPage || body == null || first.isEmpty()) {
+                val page = String(first + readSome(4096), Charsets.UTF_8)
+                r.closeQuietly()
+                val what = "http ${r.code}, ${ct.ifEmpty { "no type" }}"
+                log("drive-proxy: the player's request ($want) got $what instead of the video: ${page.replace(Regex("\\s+"), " ").take(200)}")
+                val fresh = if (refreshed) null else { refreshed = true; try { src.refresh?.invoke("$what\n$page") } catch (_: Exception) { null } }
+                if (fresh != null) { src.url = fresh.first; src.headers = fresh.second; log("drive-proxy: retrying with a freshly resolved link"); continue }
+                fail(); return
+            }
+            val upRange = r.headers["Content-Range"]
+            val total = upRange?.substringAfterLast('/')?.trim()?.toLongOrNull()
+            val head = StringBuilder()
+            if (range == null && r.code == 206 && upRange?.startsWith("bytes 0-") == true && total != null) {
+                // The player asked for the whole file, so it gets the answer to that.
+                head.append("HTTP/1.1 200 OK\r\nContent-Length: $total\r\n")
+            } else {
+                head.append("HTTP/1.1 ${r.code} ${if (r.code == 206) "Partial Content" else "OK"}\r\n")
+                r.headers["Content-Length"]?.let { head.append("Content-Length: $it\r\n") }
+                upRange?.let { head.append("Content-Range: $it\r\n") }
+            }
+            head.append("Content-Type: ${ct.ifEmpty { "application/octet-stream" }}\r\nAccept-Ranges: bytes\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n")
+            if (!src.served) { src.served = true; log("drive-proxy: original file streaming (http ${r.code}, $ct, ${upRange ?: r.headers["Content-Length"] ?: "?"})") }
+            // Closed when the host sends nothing for segmentStallTimeoutMs; not while the player is
+            // simply not reading (its buffer is full), so a paused video keeps its connection.
+            val progress = java.util.concurrent.atomic.AtomicLong(System.currentTimeMillis())
+            val writing = java.util.concurrent.atomic.AtomicBoolean(false)
+            val stall = stallWatch.scheduleWithFixedDelay({
+                if (!writing.get() && System.currentTimeMillis() - progress.get() > segmentStallTimeoutMs) {
+                    log("drive-proxy: the host stopped sending, closing the connection"); r.closeQuietly()
+                }
+            }, 5, 5, java.util.concurrent.TimeUnit.SECONDS)
+            try {
+                out.write(head.toString().toByteArray(iso))
+                if (method != "HEAD") {
+                    out.write(first)
+                    val buf = ByteArray(65_536)
+                    while (true) {
+                        val n = body.read(buf); if (n < 0) break
+                        writing.set(true); out.write(buf, 0, n); writing.set(false)
+                        progress.set(System.currentTimeMillis())
+                    }
+                }
+                out.flush()
+            } finally { stall.cancel(false); r.closeQuietly() }
+            return
+        }
     }
 
     private fun tokenised(ref: String, entry: Entry): String {
