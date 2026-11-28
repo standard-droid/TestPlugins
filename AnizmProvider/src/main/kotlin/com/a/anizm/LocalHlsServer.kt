@@ -104,13 +104,21 @@ internal class LocalHlsServer(
      * v57: segment addresses renewed during playback (Aincrad). The player's playlist copies send every
      * segment here and it is redirected to the current address for that position, so the video itself
      * goes from the host to the player directly. When the player asks for the same segment again within
-     * 20 s, that is its retry after a failed download (an expired link or session, a host gone bad):
-     * [fetchFresh] gets a fresh link (rendition id -> segment addresses, and the headers that go with
-     * them) and the retry goes to the fresh address. At most one renewal a minute.
+     * [retryWindowMs], that is its retry after a failed download (an expired link or session, a host gone
+     * bad): [fetchFresh] gets a fresh link (rendition id -> segment addresses, and the headers that go with
+     * them) and the following retries go to the fresh addresses. At most one renewal a minute.
+     * v58: the window is 8 s, not 20 (the player retries within a few seconds; a rewind usually asks for a
+     * segment fetched long before), and the fresh link is fetched in the background; only a repeat within
+     * 1.5 s, which is certainly a retry, waits for it (up to 3 s). A rewind is answered at once.
+     * [testBreakAfterMs] (the "simulate an expired link" setting): from that long after the first segment
+     * request until the first renewal, segments are sent to an address that doesn't exist.
      */
     class Renewal(initial: Map<String, List<String>>, private val linkHeaders: Map<String, String>,
+                  private val log: (String) -> Unit, private val testBreakAfterMs: Long? = null,
                   private val fetchFresh: () -> Pair<Map<String, List<String>>, Map<String, String>>?) {
         private val created = System.currentTimeMillis()
+        @Volatile private var firstRequest = 0L
+        @Volatile private var testLogged = false
         @Volatile private var current: Map<String, List<String>> = initial
         // Set when a renewal came with a different session cookie: the player still sends the one it was
         // given, so from then on the segments pass through here with the fresh one.
@@ -121,22 +129,37 @@ internal class LocalHlsServer(
         @Volatile private var renewals = 0
 
         /** The current address for the segment the player's copy lists as [orig]. */
-        fun locate(orig: String): String = where[orig]?.let { (id, i) -> current[id]?.getOrNull(i) } ?: orig
+        fun locate(orig: String): String {
+            val real = where[orig]?.let { (id, i) -> current[id]?.getOrNull(i) } ?: return orig
+            val t = testBreakAfterMs
+            if (t != null && renewals == 0 && firstRequest > 0 && System.currentTimeMillis() - firstRequest > t) {
+                if (!testLogged) { testLogged = true; log("hls-proxy: test: simulating an expired link from now on (until the next renewal)") }
+                return real.substringBefore('?') + "-anizm-test-expired"
+            }
+            return real
+        }
 
-        /** Every segment request comes through here; a repeat of a recent one renews. */
-        fun onRequest(orig: String, log: (String) -> Unit) {
+        /** Every segment request comes through here; a repeat of a recent one renews (in the background). */
+        fun onRequest(orig: String) {
             val (id, i) = where[orig] ?: return
+            if (firstRequest == 0L) firstRequest = System.currentTimeMillis()
             // Any video quality counts as the same position: the player may switch quality when one fails.
             val slot = (if (id.startsWith("v")) "v" else id) + ":" + i
             val now = System.currentTimeMillis()
             val prev = recent.put(slot, now)
             if (recent.size > 200) recent.entries.removeAll { now - it.value > 60_000L }
-            if (prev != null && now - prev < 20_000L)
-                renew("segment $i of $id asked for again after %.1f s (the player's retry: its download failed)".format(java.util.Locale.US, (now - prev) / 1000.0), log)
+            if (prev != null && now - prev < retryWindowMs && now - lastRenew >= 60_000L) {
+                val why = "segment $i of $id asked for again after %.1f s (the player's retry: its download failed)".format(java.util.Locale.US, (now - prev) / 1000.0)
+                val job = try { renewPool.submit<Boolean> { renew(why) } } catch (_: Exception) { null }
+                // A repeat within 1.5 s is the player's own retry (it retries at once, then after 1 s, 2 s…):
+                // it waits up to 3 s, so the fresh address reaches it before its retries run out. A later
+                // repeat may be a rewind, and is answered at once while the fresh link comes in the background.
+                if (now - prev < 1_500L) try { job?.get(3, java.util.concurrent.TimeUnit.SECONDS) } catch (_: Exception) {}
+            }
         }
 
         /** Fetches a fresh link unless one was fetched in the last minute; true when the addresses or the cookie changed. */
-        fun renew(why: String, log: (String) -> Unit): Boolean = synchronized(this) {
+        fun renew(why: String): Boolean = synchronized(this) {
             val now = System.currentTimeMillis()
             if (now - lastRenew < 60_000L) return false
             lastRenew = now
@@ -162,6 +185,13 @@ internal class LocalHlsServer(
                 (if (newCookie) "; new session cookie, so segments now pass through here with it" else "") +
                 (if (changed == 0 && !newCookie) " — the link is the same, so the failure is on the host's side" else ""))
             changed > 0 || newCookie
+        }
+
+        companion object {
+            const val retryWindowMs = 8_000L
+            // One thread for every stream's renewals; a renewal is a handful of small requests.
+            private val renewPool = java.util.concurrent.ThreadPoolExecutor(0, 1, 60L, java.util.concurrent.TimeUnit.SECONDS,
+                java.util.concurrent.LinkedBlockingQueue(8)) { r -> Thread(r, "anizm-hls-renew").apply { isDaemon = true } }
         }
     }
 
@@ -317,7 +347,7 @@ internal class LocalHlsServer(
                     // v57: renewable segments (Aincrad): redirected to the current address, or passed through
                     // here once a renewal brought a session cookie the player doesn't have.
                     val rn = entry.renewal
-                    rn?.onRequest(segUrl, log)
+                    rn?.onRequest(segUrl)
                     val relay = rn?.relayHeaders
                     if (!entry.strip && relay == null) {
                         val t = entry.token
@@ -344,7 +374,7 @@ internal class LocalHlsServer(
                         val code = r?.code ?: 0
                         if (code in 200..299) break
                         // v57: a renewable segment that fails here gets one fresh link before the player hears of it.
-                        val renewed = attempt < 2 && rn != null && code in 400..499 && code != 429 && rn.renew("segment answered http $code", log)
+                        val renewed = attempt < 2 && rn != null && code in 400..499 && code != 429 && rn.renew("segment answered http $code")
                         if (!renewed && ((code in 400..499 && code != 429) || attempt >= 1)) break
                         r?.closeQuietly()
                         if (!renewed) Thread.sleep(400)

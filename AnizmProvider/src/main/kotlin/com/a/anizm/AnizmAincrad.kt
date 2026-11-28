@@ -101,7 +101,7 @@ internal suspend fun AnizmProvider.processAincrad(embed: String, label: String, 
                     // The local URL is reused while the master is unchanged, so a repeat load emits the same link
                     // and CloudStream de-duplicates it. Keyed by the master's text: its /m3/v1.<token> paths
                     // expire (same after 18 min, different and dead 2 days later), and a new text means new ones.
-                    val lockKey = "$cand|${t.hashCode()}|$lockTop"
+                    val lockKey = "$cand|${t.hashCode()}|$lockTop|${settings.testBreakAincrad}"
                     val playUrl = if (local && variants.isNotEmpty())
                         (aincradLocked[lockKey]?.takeIf { now - it.second < 5 * 60 * 60_000L && localHls.has(it.first) }?.first
                             ?: aincradLocalMaster(t, cand, if (lockTop) listOf(top!!) else variants, lockTop, hlsHeaders) {
@@ -226,7 +226,13 @@ internal suspend fun AnizmProvider.aincradLocalMaster(master: String, masterUrl:
         log("aincrad: media playlists unreadable — no segment renewal for this link")
         return@coroutineScope if (lockTop) localHls.register(masterUrl, "", headers, base) else null
     }
-    val renewal = LocalHlsServer.Renewal(segs, headers) { runBlocking { aincradFresh(segs.keys, refetch) } }
+    // v58: the test setting breaks this link 90 s into playback, once; it turns itself off when the renewal runs.
+    val test = settings.testBreakAincrad
+    if (test) log("aincrad: test: this link will be broken on purpose 90 s into playback, to try the renewal")
+    val renewal = LocalHlsServer.Renewal(segs, headers, { log(it) }, if (test) 90_000L else null) {
+        if (test) settings.prefs.edit().putBoolean("test_break_aincrad", false).apply()
+        runBlocking { aincradFresh(segs.keys, refetch) }
+    }
     val swaps = texts.filter { it.first in segs }.mapNotNull { (_, u, text) -> localHls.register(u, "", headers, text, renewal = renewal)?.let { u to it } }.toMap()
     if (swaps.isEmpty()) return@coroutineScope if (lockTop) localHls.register(masterUrl, "", headers, base) else null
     log("aincrad: ${swaps.size} playlist(s) on the local server (${segs.keys.joinToString()}); a failed segment gets a fresh link")
@@ -246,10 +252,11 @@ internal suspend fun AnizmProvider.aincradFresh(ids: Set<String>, refetch: suspe
     if (!Hls.isPlaylist(master)) { log("aincrad: fresh master is not a playlist: ${oneLine(master, 80)}"); return null }
     val variants = parseVariants(master, masterUrl)
     val audio = audioMediaUriRe.find(master)?.groupValues?.get(1)?.let { Hls.resolve(masterUrl, it) }
-    val out = HashMap<String, List<String>>()
-    for (id in ids) {
-        val u = (if (id == "audio") audio else variants.firstOrNull { "v${it.height}" == id }?.url) ?: continue
-        Hls.parseMedia(get(u), u)?.segs?.takeIf { it.isNotEmpty() }?.let { s -> out[id] = s.map { it.url } }
+    // v58: the playlists at the same time; the player is waiting.
+    val out = coroutineScope {
+        ids.mapNotNull { id -> ((if (id == "audio") audio else variants.firstOrNull { "v${it.height}" == id }?.url) ?: return@mapNotNull null).let { u ->
+            async { Hls.parseMedia(get(u), u)?.segs?.takeIf { it.isNotEmpty() }?.let { s -> id to s.map { it.url } } }
+        } }.mapNotNull { it.await() }.toMap()
     }
     return out to h
 }
