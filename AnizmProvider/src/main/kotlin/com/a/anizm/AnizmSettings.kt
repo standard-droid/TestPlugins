@@ -260,6 +260,8 @@ class AnizmSettings(internal val prefs: SharedPreferences) {
             note("Google's own streams (1080p, 720p, 360p) are re-encodes, often a third of the upload's size. On: the uploaded file is listed too, as \"… Original\", with its real size. Costs a few small requests per Drive source, and Google blocks it for a few hours when the file's download quota runs out (the streams still play).")
             val lockBox = check("Aincrad: always play the best quality (no automatic switching)", settings.lockTopQuality)
             note("On: Aincrad plays only its top quality (usually 1080p), so the player never drops to a lower one; on a slow connection it buffers instead. Off: the player switches by connection speed, using Aincrad's quality labels, which are often wrong for 1080p.")
+            val testBreakBox = check("Test: simulate an expired Aincrad link", settings.testBreakAincrad)
+            note("For trying the automatic link renewal. The next Aincrad episode you load and play breaks its link on purpose 90 s in; it should buffer briefly and carry on. Turns itself off once used. \"Copy recent log\" shows what happened (lines with \"renewal\").")
 
             val scroll = ScrollView(context).apply { addView(root) }
 
@@ -278,6 +280,7 @@ class AnizmSettings(internal val prefs: SharedPreferences) {
                     e.putInt("lazy_min_quality", minQField.text.toString().trim().toIntOrNull()?.coerceIn(0, 4320) ?: settings.lazyMinQuality)
                     e.putBoolean("estimate_sizes", sizeBox.isChecked)
                     e.putBoolean("lock_top_quality", lockBox.isChecked)
+                    e.putBoolean("test_break_aincrad", testBreakBox.isChecked)
                     e.putBoolean("accurate_sizes", accurateBox.isChecked)
                     e.putBoolean("show_credits", creditsBox.isChecked)
                     e.putBoolean("drive_original", driveOriginalBox.isChecked)
@@ -328,6 +331,8 @@ class AnizmSettings(internal val prefs: SharedPreferences) {
     /** v48: translator, encoder and uploader in each source's name. */
     val showCredits get() = prefs.getBoolean("show_credits", true)
     val driveOriginal get() = prefs.getBoolean("drive_original", true)
+    /** v58: the next Aincrad link is broken on purpose 90 s into playback, to try the renewal (one-shot). */
+    val testBreakAincrad get() = prefs.getBoolean("test_break_aincrad", false)
 
     /** v48: the last 20 "the site changed" warnings, newest last, each with its date. */
     fun recentWarnings(): List<String> = prefs.getString("site_warnings", null)?.split('\n')?.filter { it.isNotBlank() } ?: emptyList()
