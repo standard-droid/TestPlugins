@@ -36,8 +36,8 @@ class AnizmSettings(internal val prefs: SharedPreferences) {
 
     companion object {
         const val PREFS_NAME = "anizm_settings"
-        /** Kept by "Defaults": state the extension learned, not choices the user made. */
-        val KEPT_ON_RESET = setOf("site_host", "site_warnings")
+        /** Kept by "Defaults": state the extension learned, not choices the user made, and the user's TMDB key. */
+        val KEPT_ON_RESET = setOf("site_host", "site_warnings", "tmdb_key")
         const val OTHER = "other"
 
         /**
@@ -243,7 +243,27 @@ class AnizmSettings(internal val prefs: SharedPreferences) {
                     text = "Cleared"
                 }
             })
-            note("Saved data: file sizes, where each player id points and which player pages never worked. It only saves requests; clearing it is always safe.")
+            note("Saved data: file sizes, where each player id points, which player pages never worked and the TV artwork found per anime. It only saves requests; clearing it is always safe.")
+
+            header("Artwork (TV)")
+            val artBox = check("Wide backgrounds and title logos on the TV home screen", settings.tvArtwork)
+            note("Only in CloudStream's TV layout, for anime the site has no wide image for (featured ones use the site's). From TMDB when a key is set below, otherwise from ani.zip (TVDB art, about half the anime). Looked up once per anime and kept on this device.")
+            val tmdbRow = LinearLayout(context).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = android.view.Gravity.CENTER_VERTICAL
+                setPadding(dp(32), 0, 0, 0)
+            }
+            tmdbRow.addView(TextView(context).apply { text = "TMDB API key: " })
+            val tmdbField = EditText(context).apply {
+                inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+                setText(settings.prefs.getString("tmdb_key", "").orEmpty())
+                hint = "optional"
+                setSingleLine(true)
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            }
+            tmdbRow.addView(tmdbField)
+            root.addView(tmdbRow)
+            note("Free at themoviedb.org → Settings → API. Either the API key (32 characters) or the read access token works. Stays on this device; \"Defaults\" keeps it.")
 
             header("Extras")
             val sniffBox = check("Use the in-app browser for players CloudStream can't read", settings.browserSniff)
@@ -286,6 +306,13 @@ class AnizmSettings(internal val prefs: SharedPreferences) {
                     e.putBoolean("drive_original", driveOriginalBox.isChecked)
                     e.putBoolean("browser_sniff", sniffBox.isChecked)
                     e.putBoolean("defer_browser_sources", deferBox.isChecked)
+                    // v59: a new key (or artwork turned back on) looks everything up again, so anime
+                    // remembered as "nothing found" without TMDB get their TMDB art.
+                    val newKey = tmdbField.text.toString().trim()
+                    if (newKey != settings.prefs.getString("tmdb_key", "").orEmpty().trim() || artBox.isChecked != settings.tvArtwork)
+                        AnizmProvider.instance?.clearArtwork()
+                    e.putBoolean("tv_artwork", artBox.isChecked)
+                    if (newKey.isEmpty()) e.remove("tmdb_key") else e.putString("tmdb_key", newKey)
                     e.apply()
                 }
                 // v50: settings only. The site's current domain and the site-change warnings are
@@ -331,6 +358,11 @@ class AnizmSettings(internal val prefs: SharedPreferences) {
     /** v48: translator, encoder and uploader in each source's name. */
     val showCredits get() = prefs.getBoolean("show_credits", true)
     val driveOriginal get() = prefs.getBoolean("drive_original", true)
+    /** v59: wide backdrops and title logos for CloudStream's TV home header (AnizmArtwork.kt). */
+    val tvArtwork get() = prefs.getBoolean("tv_artwork", true)
+    /** v59: the user's TMDB v3 API key or v4 read token; null when unset or clearly not one. */
+    val tmdbKey: String? get() = prefs.getString("tmdb_key", null)?.trim()?.takeIf { tmdbKeyRe.matches(it) }
+    private val tmdbKeyRe = Regex("""[0-9a-fA-F]{32}|eyJ[\w-]+\.[\w-]+\.[\w-]+""")
     /** v58: the next Aincrad link is broken on purpose 90 s into playback, to try the renewal (one-shot). */
     val testBreakAincrad get() = prefs.getBoolean("test_break_aincrad", false)
 
