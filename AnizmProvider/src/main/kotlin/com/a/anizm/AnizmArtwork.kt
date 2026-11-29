@@ -117,7 +117,7 @@ private suspend fun AnizmProvider.tmdbImages(pick: AnizmArt.TmdbPick, key: Strin
 /**
  * TMDB first (when a key is set): a search by title, then the show's images. Then ani.zip, found
  * through AniList: its TMDB id (when TMDB's own search missed or the show has no images yet, e.g. a
- * new season) and its TVDB fanart. Logos only come from TMDB (Turkish or English, see AnizmArt.tmdbArt).
+ * new season) and its TVDB fanart. Logos only come from TMDB (English, else Turkish, see AnizmArt.tmdbArt).
  */
 internal suspend fun AnizmProvider.findArtwork(anime: AnizmParser.Anime, english: String?, lookup: ArtLookup): AnizmArt.Art {
     val titles = listOf(anime.title) + anime.aliases

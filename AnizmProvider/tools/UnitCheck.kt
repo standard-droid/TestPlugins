@@ -310,7 +310,8 @@ fun main() {
     check("backdrop: textless, best voted", art.backdrop == "https://image.tmdb.org/t/p/original/textless-best.jpg", art.backdrop)
     check("logo: English PNG, no SVG, no other languages", art.logo == "https://image.tmdb.org/t/p/w500/en.png", art.logo)
     check("logo: a Japanese one alone is not used", AnizmArt.tmdbArt("""{"backdrops":[],"logos":[{"file_path":"/ja.png","iso_639_1":"ja","vote_average":9}]}""", "w1280").logo == null)
-    check("logo: Turkish before English", AnizmArt.tmdbArt("""{"logos":[{"file_path":"/en.png","iso_639_1":"en","vote_average":9},{"file_path":"/tr.png","iso_639_1":"tr","vote_average":1}]}""", "w1280").logo == "https://image.tmdb.org/t/p/w500/tr.png")
+    check("logo: English before Turkish", AnizmArt.tmdbArt("""{"logos":[{"file_path":"/tr.png","iso_639_1":"tr","vote_average":9},{"file_path":"/en.png","iso_639_1":"en","vote_average":1}]}""", "w1280").logo == "https://image.tmdb.org/t/p/w500/en.png")
+    check("logo: Turkish when there is no English one", AnizmArt.tmdbArt("""{"logos":[{"file_path":"/ja.png","iso_639_1":"ja","vote_average":9},{"file_path":"/tr.png","iso_639_1":"tr","vote_average":1}]}""", "w1280").logo == "https://image.tmdb.org/t/p/w500/tr.png")
     check("no images → empty", AnizmArt.tmdbArt("""{"backdrops":[],"logos":[]}""", "w1280").isEmpty)
     val anilist = """{"data":{"Page":{"media":[
         {"id":1,"title":{"romaji":"Frieren Gaiden","english":null,"native":null},"synonyms":[],"seasonYear":2023},
