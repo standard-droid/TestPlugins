@@ -247,7 +247,7 @@ class AnizmSettings(internal val prefs: SharedPreferences) {
 
             header("Artwork (TV)")
             val artBox = check("Wide backgrounds and title logos on the TV home screen", settings.tvArtwork)
-            note("Only in CloudStream's TV layout, for anime the site has no wide image for (featured ones use the site's). From TMDB when a key is set below, otherwise from ani.zip (TVDB art, about half the anime). Looked up once per anime and kept on this device.")
+            note("Only in CloudStream's TV and emulator layouts, for anime the site has no wide image for (featured ones use the site's). From TMDB when a key is set below, otherwise from ani.zip (TVDB art, about half the anime). Looked up once per anime and kept on this device.")
             val tmdbRow = LinearLayout(context).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = android.view.Gravity.CENTER_VERTICAL

@@ -17,9 +17,11 @@ import okhttp3.RequestBody.Companion.toRequestBody
 // service didn't answer is not remembered, so the next load tries again.
 
 /**
- * True when CloudStream shows its TV (or emulator) layout, where the home header is a wide strip.
- * Asks CloudStream's own Globals.isLayout, so a layout forced in its settings counts; if that class
- * ever moves, Android's TV mode decides.
+ * True when CloudStream shows its TV or emulator layout. Both use the TV screens, where the home
+ * header is a wide strip, so both get the same artwork.
+ * Asks CloudStream's own Globals.isLayout(TV or EMULATOR), so a layout forced in its settings counts.
+ * v62: if that class ever moves, CloudStream's saved layout setting decides (1 = TV, 2 = emulator,
+ * 0 = phone), and only for "automatic" (-1) Android's TV mode.
  */
 internal fun isTvLayout(): Boolean {
     try {
@@ -29,6 +31,11 @@ internal fun isTvLayout(): Boolean {
     } catch (_: Throwable) {}
     return try {
         val ctx = com.lagradost.cloudstream3.CloudStreamApp.context ?: return false
+        // CloudStream's default preferences (androidx PreferenceManager's file name).
+        when (ctx.getSharedPreferences("${ctx.packageName}_preferences", android.content.Context.MODE_PRIVATE).getInt("app_layout_key", -1)) {
+            1, 2 -> return true
+            0 -> return false
+        }
         val ui = ctx.getSystemService(android.content.Context.UI_MODE_SERVICE) as? android.app.UiModeManager
         ui?.currentModeType == android.content.res.Configuration.UI_MODE_TYPE_TELEVISION ||
             ctx.packageManager.hasSystemFeature(android.content.pm.PackageManager.FEATURE_LEANBACK)
