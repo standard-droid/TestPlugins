@@ -117,7 +117,7 @@ private suspend fun AnizmProvider.tmdbImages(pick: AnizmArt.TmdbPick, key: Strin
 /**
  * TMDB first (when a key is set): a search by title, then the show's images. Then ani.zip, found
  * through AniList: its TMDB id (when TMDB's own search missed or the show has no images yet, e.g. a
- * new season) and its TVDB fanart and logo. Each part fills what the one before left empty.
+ * new season) and its TVDB fanart. Logos only come from TMDB (Turkish or English, see AnizmArt.tmdbArt).
  */
 internal suspend fun AnizmProvider.findArtwork(anime: AnizmParser.Anime, english: String?, lookup: ArtLookup): AnizmArt.Art {
     val titles = listOf(anime.title) + anime.aliases
@@ -132,7 +132,8 @@ internal suspend fun AnizmProvider.findArtwork(anime: AnizmParser.Anime, english
             break
         }
     }
-    if (tmdb?.backdrop != null && tmdb.logo != null) { lookup.via = "tmdb"; return tmdb }
+    // v60: ani.zip adds no logo any more, so a TMDB backdrop is the end of the lookup.
+    if (tmdb?.backdrop != null) { lookup.via = "tmdb"; return tmdb }
 
     val body = buildJsonObject {
         put("query", AnizmArt.ANILIST_QUERY)
@@ -149,7 +150,7 @@ internal suspend fun AnizmProvider.findArtwork(anime: AnizmParser.Anime, english
     val viaId = if (key != null && tmdb?.backdrop == null && zip?.tmdb != null && zip.tmdb != tmdbId) tmdbImages(zip.tmdb, key, lookup) else null
 
     val backdrop = tmdb?.backdrop ?: viaId?.backdrop ?: zip?.fanart
-    val logo = tmdb?.logo ?: viaId?.logo ?: zip?.logo
+    val logo = tmdb?.logo ?: viaId?.logo
     lookup.via = when (backdrop) {
         null -> ""
         tmdb?.backdrop -> "tmdb"

@@ -308,7 +308,9 @@ fun main() {
         {"file_path":"/en.png","iso_639_1":"en","vote_average":5},{"file_path":"/de.png","iso_639_1":"de","vote_average":10}]}"""
     val art = AnizmArt.tmdbArt(tmdbImages, "original")
     check("backdrop: textless, best voted", art.backdrop == "https://image.tmdb.org/t/p/original/textless-best.jpg", art.backdrop)
-    check("logo: English PNG before Japanese, no SVG, no other languages", art.logo == "https://image.tmdb.org/t/p/w500/en.png", art.logo)
+    check("logo: English PNG, no SVG, no other languages", art.logo == "https://image.tmdb.org/t/p/w500/en.png", art.logo)
+    check("logo: a Japanese one alone is not used", AnizmArt.tmdbArt("""{"backdrops":[],"logos":[{"file_path":"/ja.png","iso_639_1":"ja","vote_average":9}]}""", "w1280").logo == null)
+    check("logo: Turkish before English", AnizmArt.tmdbArt("""{"logos":[{"file_path":"/en.png","iso_639_1":"en","vote_average":9},{"file_path":"/tr.png","iso_639_1":"tr","vote_average":1}]}""", "w1280").logo == "https://image.tmdb.org/t/p/w500/tr.png")
     check("no images → empty", AnizmArt.tmdbArt("""{"backdrops":[],"logos":[]}""", "w1280").isEmpty)
     val anilist = """{"data":{"Page":{"media":[
         {"id":1,"title":{"romaji":"Frieren Gaiden","english":null,"native":null},"synonyms":[],"seasonYear":2023},
@@ -318,7 +320,7 @@ fun main() {
     val zip = AnizmArt.aniZip("""{"images":[{"coverType":"Banner","url":"https://artworks.thetvdb.com/b.jpg"},
         {"coverType":"Fanart","url":"https://artworks.thetvdb.com/f.jpg"},{"coverType":"Clearlogo","url":"https://artworks.thetvdb.com/l.png"}],
         "mappings":{"type":"TV","anilist_id":154587,"themoviedb_id":"209867","thetvdb_id":424536}}""")
-    check("ani.zip: fanart, logo and TMDB id", zip == AnizmArt.AniZip("https://artworks.thetvdb.com/f.jpg", "https://artworks.thetvdb.com/l.png", AnizmArt.TmdbPick("tv", "209867")), zip)
+    check("ani.zip: fanart and TMDB id", zip == AnizmArt.AniZip("https://artworks.thetvdb.com/f.jpg", AnizmArt.TmdbPick("tv", "209867")), zip)
     check("ani.zip: a movie's TMDB id", AnizmArt.aniZip("""{"images":[],"mappings":{"type":"MOVIE","themoviedb_id":"3570"}}""")?.tmdb == AnizmArt.TmdbPick("movie", "3570"))
     check("saved form round-trips", AnizmArt.decode(AnizmArt.encode(AnizmArt.Art("https://a/b.jpg", null))) == AnizmArt.Art("https://a/b.jpg", null) &&
         AnizmArt.decode(AnizmArt.encode(AnizmArt.Art(null, "https://l.png"))) == AnizmArt.Art(null, "https://l.png"))
