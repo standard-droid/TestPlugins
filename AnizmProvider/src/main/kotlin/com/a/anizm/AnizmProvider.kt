@@ -115,7 +115,7 @@ class AnizmProvider(internal val settings: AnizmSettings) : MainAPI() {
             val lookup = ArtLookup()
             val art = withTimeoutOrNull(15_000L) { findArtwork(a, a.aliases.firstOrNull { asciiOnlyRe.matches(it) }, lookup) }
                 ?: return@step false to "timed out"
-            val where = "layout ${if (isTvLayout()) "TV (used)" else "phone (not used there)"}, " +
+            val where = "layout ${if (isTvLayout()) "TV/emulator (used)" else "phone (not used there)"}, " +
                 "${if (!settings.tvArtwork) "turned off, " else ""}TMDB key ${if (settings.tmdbKey != null) "set" else "not set"}"
             (if (art.backdrop != null && lookup.answered) true else if (art.backdrop != null || lookup.answered) null else false) to
                 "backdrop ${art.backdrop?.substringAfter("//")?.substringBefore('/') ?: "none"}, logo ${if (art.logo != null) "yes" else "no"}" +
