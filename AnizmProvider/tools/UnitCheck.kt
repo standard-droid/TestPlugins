@@ -3,6 +3,7 @@
 // AnizmParser that need no saved pages. Not part of the Gradle build — run tools/check-units.sh.
 // Exits non-zero if any check fails. The playlists below are shaped like the live ones (2026-11-10).
 
+import com.a.anizm.AnizmArt
 import com.a.anizm.AnizmParser
 import com.a.anizm.Hls
 import com.a.anizm.onDomain
@@ -274,6 +275,54 @@ fun main() {
     check("not marked outside a casting run", !outside)
     check("marked inside one, and in its child coroutines", inside && inChild, "$inside $inChild")
     check("local addresses recognised", isLocalLink("http://127.0.0.1:41234/hls/abc.m3u8") && !isLocalLink("https://anizmplayer.com/cdn/hls/x/master.txt"))
+
+    section("TV artwork (TMDB, AniList, ani.zip answers of 2026-11-29)")
+    check("season markers removed", AnizmArt.baseTitle("Aoashi 2nd Season") == "Aoashi" && AnizmArt.baseTitle("Ao no Hako Season 2") == "Ao no Hako" &&
+        AnizmArt.baseTitle("Guangyin Zhi Wai 2") == "Guangyin Zhi Wai" && AnizmArt.baseTitle("Koori no Jouheki 2nd Season") == "Koori no Jouheki",
+        listOf("Aoashi 2nd Season", "Ao no Hako Season 2", "Guangyin Zhi Wai 2").map { AnizmArt.baseTitle(it) })
+    check("numbers that are part of the name kept", AnizmArt.baseTitle("Mob Psycho 100") == "Mob Psycho 100" && AnizmArt.baseTitle("86") == "86" &&
+        AnizmArt.baseTitle("Kaiju No. 8") == "Kaiju No. 8", listOf("Mob Psycho 100", "86", "Kaiju No. 8").map { AnizmArt.baseTitle(it) })
+    check("queries: title, then without season, then English, at most 3",
+        AnizmArt.queries("Kusuriya no Hitorigoto 3rd Season", "The Apothecary Diaries") == listOf("Kusuriya no Hitorigoto 3rd Season", "Kusuriya no Hitorigoto", "The Apothecary Diaries"),
+        AnizmArt.queries("Kusuriya no Hitorigoto 3rd Season", "The Apothecary Diaries"))
+    // Trimmed /search/multi answers. A live-action show first (no Animation genre), then the anime.
+    val tmdbSearch = """{"page":1,"results":[
+        {"id":111,"media_type":"tv","name":"Blue Box (Drama)","original_name":"アオのハコ","genre_ids":[18],"first_air_date":"2025-01-01"},
+        {"id":207347,"media_type":"tv","name":"Blue Box","original_name":"アオのハコ","genre_ids":[16,18],"first_air_date":"2024-10-03"},
+        {"id":9,"media_type":"person","name":"Someone"}]}"""
+    check("search: the animated show, a later season's year accepted", AnizmArt.tmdbPick(tmdbSearch, listOf("Ao no Hako Season 2"), 2026) == AnizmArt.TmdbPick("tv", "207347"),
+        AnizmArt.tmdbPick(tmdbSearch, listOf("Ao no Hako Season 2"), 2026))
+    check("search: a show that started years after the anime is refused", AnizmArt.tmdbPick(tmdbSearch, listOf("Ao no Hako"), 2020) == null)
+    val tmdbTwo = """{"results":[
+        {"id":1,"media_type":"tv","name":"Other Anime","genre_ids":[16],"first_air_date":"2020-01-01"},
+        {"id":220542,"media_type":"tv","name":"The Apothecary Diaries","original_name":"薬屋のひとりごと","genre_ids":[16,9648],"first_air_date":"2023-10-22"}]}"""
+    check("search: a name match beats TMDB's order", AnizmArt.tmdbPick(tmdbTwo, listOf("Kusuriya no Hitorigoto 3rd Season", "The Apothecary Diaries"), 2026)?.id == "220542")
+    check("search: a movie only within a year", AnizmArt.tmdbPick("""{"results":[{"id":3570,"media_type":"movie","title":"Sailor Moon R: The Movie","genre_ids":[16],"release_date":"1993-12-05"}]}""", listOf("Bishoujo Senshi Sailor Moon R: The Movie"), 1993) == AnizmArt.TmdbPick("movie", "3570") &&
+        AnizmArt.tmdbPick("""{"results":[{"id":3570,"media_type":"movie","title":"X","genre_ids":[16],"release_date":"1993-12-05"}]}""", listOf("Y"), 2010) == null)
+    check("search: nothing usable → null", AnizmArt.tmdbPick("""{"results":[]}""", listOf("x"), null) == null && AnizmArt.tmdbPick("not json", listOf("x"), null) == null)
+    val tmdbImages = """{"backdrops":[
+        {"file_path":"/en.jpg","iso_639_1":"en","vote_average":9.0,"width":3840},
+        {"file_path":"/textless-small.jpg","iso_639_1":null,"vote_average":5.0,"width":1920},
+        {"file_path":"/textless-best.jpg","iso_639_1":null,"vote_average":5.5,"width":3840}],
+      "logos":[{"file_path":"/ja.png","iso_639_1":"ja","vote_average":9},{"file_path":"/en.svg","iso_639_1":"en","vote_average":9},
+        {"file_path":"/en.png","iso_639_1":"en","vote_average":5},{"file_path":"/de.png","iso_639_1":"de","vote_average":10}]}"""
+    val art = AnizmArt.tmdbArt(tmdbImages, "original")
+    check("backdrop: textless, best voted", art.backdrop == "https://image.tmdb.org/t/p/original/textless-best.jpg", art.backdrop)
+    check("logo: English PNG before Japanese, no SVG, no other languages", art.logo == "https://image.tmdb.org/t/p/w500/en.png", art.logo)
+    check("no images → empty", AnizmArt.tmdbArt("""{"backdrops":[],"logos":[]}""", "w1280").isEmpty)
+    val anilist = """{"data":{"Page":{"media":[
+        {"id":1,"title":{"romaji":"Frieren Gaiden","english":null,"native":null},"synonyms":[],"seasonYear":2023},
+        {"id":154587,"title":{"romaji":"Sousou no Frieren","english":"Frieren: Beyond Journey's End","native":"葬送のフリーレン"},"synonyms":["Frieren"],"seasonYear":2023}]}}}"""
+    check("AniList: only a name match", AnizmArt.anilistPick(anilist, listOf("Sousou no Frieren"), 2023) == "154587")
+    check("AniList: year more than one off refused", AnizmArt.anilistPick(anilist, listOf("Sousou no Frieren"), 2030) == null)
+    val zip = AnizmArt.aniZip("""{"images":[{"coverType":"Banner","url":"https://artworks.thetvdb.com/b.jpg"},
+        {"coverType":"Fanart","url":"https://artworks.thetvdb.com/f.jpg"},{"coverType":"Clearlogo","url":"https://artworks.thetvdb.com/l.png"}],
+        "mappings":{"type":"TV","anilist_id":154587,"themoviedb_id":"209867","thetvdb_id":424536}}""")
+    check("ani.zip: fanart, logo and TMDB id", zip == AnizmArt.AniZip("https://artworks.thetvdb.com/f.jpg", "https://artworks.thetvdb.com/l.png", AnizmArt.TmdbPick("tv", "209867")), zip)
+    check("ani.zip: a movie's TMDB id", AnizmArt.aniZip("""{"images":[],"mappings":{"type":"MOVIE","themoviedb_id":"3570"}}""")?.tmdb == AnizmArt.TmdbPick("movie", "3570"))
+    check("saved form round-trips", AnizmArt.decode(AnizmArt.encode(AnizmArt.Art("https://a/b.jpg", null))) == AnizmArt.Art("https://a/b.jpg", null) &&
+        AnizmArt.decode(AnizmArt.encode(AnizmArt.Art(null, "https://l.png"))) == AnizmArt.Art(null, "https://l.png"))
+    check("a TMDB key in an address is redacted", !redactForLog("GET https://api.themoviedb.org/3/search/multi?query=x&api_key=78f1f18b0c1b34b4e13750cb5db75534").contains("4e13750cb5db"))
 
     println("\n$passed passed, $failed failed")
     exitProcess(if (failed == 0) 0 else 1)

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Compiles Hls.kt, AnizmParser.kt, AnizmJson.kt, AnizmUrls.kt and AnizmCasting.kt with a standalone kotlinc and runs tools/UnitCheck.kt over them:
-# playlist parsing, the timestamp-join search, MPEG-TS timestamps, size arithmetic, source credits, address helpers.
+# Compiles Hls.kt, AnizmParser.kt, AnizmArt.kt, AnizmJson.kt, AnizmUrls.kt and AnizmCasting.kt with a standalone kotlinc and runs tools/UnitCheck.kt over them:
+# playlist parsing, the timestamp-join search, MPEG-TS timestamps, size arithmetic, source credits, address helpers, TV artwork choice.
 # Needs only a JDK and network access to github.com + repo1.maven.org (first run); no Gradle, no
 # Android SDK and no saved pages, so it runs anywhere, CI included.
 #   AnizmProvider/tools/check-units.sh
@@ -24,7 +24,7 @@ out="$cache/out-units"; rm -rf "$out"; mkdir -p "$out"
 src="$here/../src/main/kotlin/com/a/anizm"
 # The serialization compiler plugin ships with kotlinc; AppUtilsShim.kt stands in for CloudStream's AppUtils.
 "$cache/kotlinc/bin/kotlinc" -nowarn -Xplugin="$cache/kotlinc/lib/kotlinx-serialization-compiler-plugin.jar" -cp "$cp" -d "$out" \
-  "$src/AnizmParser.kt" "$src/AnizmJson.kt" "$src/Hls.kt" "$src/AnizmUrls.kt" "$src/AnizmCasting.kt" "$here/AppUtilsShim.kt" "$here/UnitCheck.kt" 2>&1 | grep -v '^Picked up JAVA_TOOL_OPTIONS' || true
+  "$src/AnizmParser.kt" "$src/AnizmArt.kt" "$src/AnizmJson.kt" "$src/Hls.kt" "$src/AnizmUrls.kt" "$src/AnizmCasting.kt" "$here/AppUtilsShim.kt" "$here/UnitCheck.kt" 2>&1 | grep -v '^Picked up JAVA_TOOL_OPTIONS' || true
 [ -f "$out/UnitCheckKt.class" ] || { echo "compile failed"; exit 1; }
 exec java -Dfile.encoding=UTF-8 -Dstdout.encoding=UTF-8 \
   -cp "$out$sep$cp$sep$cache/kotlinc/lib/kotlin-stdlib.jar" UnitCheckKt

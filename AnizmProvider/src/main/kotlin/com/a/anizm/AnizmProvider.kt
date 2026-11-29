@@ -60,6 +60,7 @@ class AnizmProvider(internal val settings: AnizmSettings) : MainAPI() {
         embedCache.clear(); embedStore.clear(); videoCredits.clear(); mediaStore.clear(); sniffDeadHosts.clear()
         sourceListCache.clear(); aincradCache.clear(); aincradLocked.clear(); playlistTexts.clear(); sniffCache.clear()
         driveStreamCache.clear(); driveOriginalCache.clear(); sistennGone.clear(); sniffHostFails.clear(); sniffHostBlockedUntil.clear()
+        clearArtwork()
         log("settings: saved data cleared")
     }
 
@@ -97,16 +98,29 @@ class AnizmProvider(internal val settings: AnizmSettings) : MainAPI() {
         step("Search page (/arama)") { val c = searchHtml(query); c.isNotEmpty() to "${c.size} results" }
         step("Search suggestions") { val c = searchSuggest(query); (if (c.isNotEmpty()) true else null) to "${c.size} results" }
         var episodeUrl: String? = null
+        var checkedAnime: AnizmParser.Anime? = null
         step("Anime page") {
             val url = "$mainUrl/$slug"
             val doc = siteDocument(url, pageHeaders) ?: return@step false to "page didn't load"
             val a = AnizmParser.anime(doc, url)
+            checkedAnime = a
             episodeUrl = (a.episodes.firstOrNull { it.number == 1 } ?: a.episodes.firstOrNull())?.url
             val namesOk = a.episodes.none { it.name.contains("altyaz", ignoreCase = true) || it.name.length > 40 }
             (a.episodes.isNotEmpty() && namesOk && a.poster != null && a.plot != null) to
                 "'${a.title}', ${a.episodes.size} episodes (first '${a.episodes.firstOrNull()?.name}'), poster ${if (a.poster != null) "yes" else "MISSING"}, " +
                 "plot ${a.plot?.length ?: 0} chars, year ${a.year}, ${a.tags.size} genres, ${a.aliases.size} other names"
         }
+        // v59: a fresh lookup (not the saved one), on any layout, so it also shows whether the TMDB key works.
+        checkedAnime?.let { a -> step("TV artwork") {
+            val lookup = ArtLookup()
+            val art = withTimeoutOrNull(15_000L) { findArtwork(a, a.aliases.firstOrNull { asciiOnlyRe.matches(it) }, lookup) }
+                ?: return@step false to "timed out"
+            val where = "layout ${if (isTvLayout()) "TV (used)" else "phone (not used there)"}, " +
+                "${if (!settings.tvArtwork) "turned off, " else ""}TMDB key ${if (settings.tmdbKey != null) "set" else "not set"}"
+            (if (art.backdrop != null && lookup.answered) true else if (art.backdrop != null || lookup.answered) null else false) to
+                "backdrop ${art.backdrop?.substringAfter("//")?.substringBefore('/') ?: "none"}, logo ${if (art.logo != null) "yes" else "no"}" +
+                (if (lookup.via.isNotEmpty()) " (${lookup.via})" else "") + (if (!lookup.answered) ", a service didn't answer (see the log)" else "") + "; $where"
+        } }
         val ep = episodeUrl ?: return out.also { it += "✗ Stopped here: no episode to test" }
         var translators = emptyList<AnizmParser.Translator>()
         step("Episode page → fansubs") {
@@ -332,6 +346,11 @@ class AnizmProvider(internal val settings: AnizmSettings) : MainAPI() {
     internal val cacheTtlMs = 24 * 60 * 60 * 1000L
     internal val embedCache = TtlCache<String, String>(400, cacheTtlMs)
     internal val embedStore by lazy { PersistentCache(settings.prefs, "embeds", 600, cacheTtlMs) }
+    // v59: TV header artwork per anime (AnizmArtwork.kt): found art for 30 days, "nothing found" for 3.
+    internal val artStore by lazy { PersistentCache(settings.prefs, "art", 500, 30L * 24 * 60 * 60 * 1000) }
+    internal val artMisses by lazy { PersistentCache(settings.prefs, "art_miss", 500, 3L * 24 * 60 * 60 * 1000) }
+    internal val artLocks = java.util.concurrent.ConcurrentHashMap<String, Mutex>()
+    internal fun clearArtwork() { artStore.clear(); artMisses.clear() }
     // Who made a source (translator, encoder, uploader), by player id; see fetchVideoInfo.
     internal val videoCredits = TtlCache<String, String>(600, cacheTtlMs)
 
@@ -867,12 +886,17 @@ class AnizmProvider(internal val settings: AnizmSettings) : MainAPI() {
         val jap = aliases?.firstOrNull { japaneseScriptRe.containsMatchIn(it) }
         val syns = aliases?.filter { it != eng && it != jap }?.ifEmpty { null }
         log("load: '${anime.title}' poster=${anime.poster != null} plot=${(anime.plot?.length ?: 0) > 0} eps=${episodes.size} eng=$eng jap=$jap syns=${syns?.size ?: 0}")
+        val heroBanner = heroBanners[url] ?: heroBanners[onCurrentHost(url)]
+        // v59: on TV, a wide backdrop (and title logo) from TMDB / ani.zip when the site has none.
+        val art = if (heroBanner == null) tvArtwork(url, anime, eng) else null
         return newAnimeLoadResponse(anime.title, url, TvType.Anime) {
             posterUrl = anime.poster; this.plot = anime.plot; this.year = anime.year; this.tags = anime.tags.ifEmpty { null }
-            // v42: only the site's own banner (featured anime). Left empty otherwise on purpose: CloudStream
+            // v42: the site's own banner (featured anime). Otherwise left empty on phones on purpose: CloudStream
             // then fills the details screen with AniList's banner itself, and its home header (tall on phones)
             // shows the poster instead of a stretched wide strip. v41's Kitsu/AniList lookups did the opposite.
-            this.backgroundPosterUrl = heroBanners[url] ?: heroBanners[onCurrentHost(url)]
+            // v59: on TV the header is a wide strip, where the poster was the stretched one: art.backdrop there.
+            this.backgroundPosterUrl = heroBanner ?: art?.backdrop
+            this.logoUrl = art?.logo
             this.engName = eng
             this.japName = jap
             this.synonyms = syns
