@@ -88,9 +88,9 @@ internal object AnizmArt {
      * TMDB /{tv|movie}/{id}/images answer → the backdrop and logo to use.
      * Backdrop: textless first (no language), then Japanese, then English; within that, the best
      * voted, then the widest. [backdropSize] is "original" or "w1280".
-     * Logo: Turkish, then English; PNG only (SVG may not load in the app's image loader). v60: never
-     * Japanese, as the logo replaces the title text and a kana/kanji one hid the romaji name; with no
-     * Turkish or English logo the header shows the title as text.
+     * Logo: English (or romaji, which TMDB files as English), then Turkish; PNG only (SVG may not load
+     * in the app's image loader). v60: never Japanese, as the logo replaces the title text and a
+     * kana/kanji one hid the romaji name; with neither, the header shows the title as text.
      */
     fun tmdbArt(text: String, backdropSize: String): Art {
         val root = tryParseJson<JsonElement>(text) ?: return Art(null, null)
@@ -103,8 +103,8 @@ internal object AnizmArt {
             .firstOrNull()?.str("file_path")
         val logo = root.arr("logos").orEmpty()
             .filter { l -> l.str("file_path")?.let { it.startsWith("/") && it.endsWith(".png", ignoreCase = true) } == true }
-            .filter { it.str("iso_639_1") in setOf("tr", "en") }
-            .sortedWith(compareBy<JsonElement> { rank(it.str("iso_639_1"), listOf("tr", "en")) }
+            .filter { it.str("iso_639_1") in setOf("en", "tr") }
+            .sortedWith(compareBy<JsonElement> { rank(it.str("iso_639_1"), listOf("en", "tr")) }
                 .thenByDescending { num(it, "vote_average") })
             .firstOrNull()?.str("file_path")
         return Art(backdrop?.let { "$TMDB_IMG$backdropSize$it" }, logo?.let { "${TMDB_IMG}w500$it" })

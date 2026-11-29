@@ -347,10 +347,11 @@ class AnizmProvider(internal val settings: AnizmSettings) : MainAPI() {
     internal val embedCache = TtlCache<String, String>(400, cacheTtlMs)
     internal val embedStore by lazy { PersistentCache(settings.prefs, "embeds", 600, cacheTtlMs) }
     // v59: TV header artwork per anime (AnizmArtwork.kt): found art for 30 days, "nothing found" for 3.
-    // v60: "art2", so art saved by v59 (some with Japanese logos) is looked up again; its entry is dropped.
+    // A new name when the choice of art changes, so what older versions saved is looked up again and
+    // their entries are dropped: v60 "art2" (v59 had Japanese logos), v61 "art3" (v60 put Turkish before English).
     internal val artStore by lazy {
-        try { settings.prefs.edit().remove("art").apply() } catch (_: Exception) {}
-        PersistentCache(settings.prefs, "art2", 500, 30L * 24 * 60 * 60 * 1000)
+        try { settings.prefs.edit().remove("art").remove("art2").apply() } catch (_: Exception) {}
+        PersistentCache(settings.prefs, "art3", 500, 30L * 24 * 60 * 60 * 1000)
     }
     internal val artMisses by lazy { PersistentCache(settings.prefs, "art_miss", 500, 3L * 24 * 60 * 60 * 1000) }
     internal val artLocks = java.util.concurrent.ConcurrentHashMap<String, Mutex>()
