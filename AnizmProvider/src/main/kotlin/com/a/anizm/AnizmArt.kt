@@ -88,7 +88,9 @@ internal object AnizmArt {
      * TMDB /{tv|movie}/{id}/images answer → the backdrop and logo to use.
      * Backdrop: textless first (no language), then Japanese, then English; within that, the best
      * voted, then the widest. [backdropSize] is "original" or "w1280".
-     * Logo: Turkish, then English, then Japanese; PNG only (SVG may not load in the app's image loader).
+     * Logo: Turkish, then English; PNG only (SVG may not load in the app's image loader). v60: never
+     * Japanese, as the logo replaces the title text and a kana/kanji one hid the romaji name; with no
+     * Turkish or English logo the header shows the title as text.
      */
     fun tmdbArt(text: String, backdropSize: String): Art {
         val root = tryParseJson<JsonElement>(text) ?: return Art(null, null)
@@ -101,8 +103,8 @@ internal object AnizmArt {
             .firstOrNull()?.str("file_path")
         val logo = root.arr("logos").orEmpty()
             .filter { l -> l.str("file_path")?.let { it.startsWith("/") && it.endsWith(".png", ignoreCase = true) } == true }
-            .filter { it.str("iso_639_1") in setOf("tr", "en", "ja") }
-            .sortedWith(compareBy<JsonElement> { rank(it.str("iso_639_1"), listOf("tr", "en", "ja")) }
+            .filter { it.str("iso_639_1") in setOf("tr", "en") }
+            .sortedWith(compareBy<JsonElement> { rank(it.str("iso_639_1"), listOf("tr", "en")) }
                 .thenByDescending { num(it, "vote_average") })
             .firstOrNull()?.str("file_path")
         return Art(backdrop?.let { "$TMDB_IMG$backdropSize$it" }, logo?.let { "${TMDB_IMG}w500$it" })
@@ -132,8 +134,11 @@ internal object AnizmArt {
         return null
     }
 
-    /** What ani.zip /mappings says: TVDB fanart and clear logo, and TMDB's id and kind for the same show. */
-    data class AniZip(val fanart: String?, val logo: String?, val tmdb: TmdbPick?)
+    /**
+     * What ani.zip /mappings says: TVDB fanart, and TMDB's id and kind for the same show. v60: its
+     * clear logo isn't read, as ani.zip doesn't say its language (some were Japanese).
+     */
+    data class AniZip(val fanart: String?, val tmdb: TmdbPick?)
 
     fun aniZip(text: String): AniZip? {
         val root = tryParseJson<JsonElement>(text) ?: return null
@@ -143,7 +148,7 @@ internal object AnizmArt {
         val m = root.obj("mappings")
         val tmdb = m.str("themoviedb_id")?.takeIf { it.all(Char::isDigit) }
             ?.let { TmdbPick(if (m.str("type").equals("movie", ignoreCase = true)) "movie" else "tv", it) }
-        return AniZip(image("Fanart"), image("Clearlogo"), tmdb)
+        return AniZip(image("Fanart"), tmdb)
     }
 
     // Saved as one line per show: "<backdrop>\t<logo>", either part empty.
