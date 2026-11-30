@@ -42,13 +42,15 @@ internal suspend fun AnizmProvider.chromeFetch(url: String, requestHeaders: Map<
             catch (t: Throwable) { noteCronetFailure(t); log("net: Chrome stack could not open ${current.substringBefore('?').takeLast(60)} (${t.javaClass.simpleName})"); return null }
         val timedOut = java.util.concurrent.atomic.AtomicBoolean(false)
         val finished = java.util.concurrent.atomic.AtomicBoolean(false)
+        // v63: set when the watchdog ends the request because the caller was cancelled.
+        val cancelled = java.util.concurrent.atomic.AtomicBoolean(false)
         val result: Pair<Int, ByteArray>? = coroutineScope {
             // Ends the blocking request below on a timeout, and (v48) when the caller is cancelled:
             // leaving the screen used to leave the request running until its own timeout.
             val watchdog = launch {
                 try { delay(left); timedOut.set(true); try { conn.disconnect() } catch (_: Throwable) {} }
                 catch (e: kotlinx.coroutines.CancellationException) {
-                    if (!finished.get()) try { conn.disconnect() } catch (_: Throwable) {}
+                    if (!finished.get()) { cancelled.set(true); try { conn.disconnect() } catch (_: Throwable) {} }
                     throw e
                 }
             }
@@ -73,6 +75,13 @@ internal suspend fun AnizmProvider.chromeFetch(url: String, requestHeaders: Map<
             } catch (e: kotlinx.coroutines.CancellationException) { throw e }
             catch (e: Exception) {
                 if (timedOut.get()) throw java.net.SocketTimeoutException("timeout")
+                // v63: the caller went away (CloudStream reloaded its home page, the user left a screen),
+                // and the watchdog's disconnect() made the request fail with "disconnect() called".
+                // That is a cancellation, not a failure of Chrome's stack: it isn't counted toward
+                // switching the stack off and isn't retried on OkHttp. (Box log 2026-11-30: the first
+                // two home requests after start were logged as failures and counted.)
+                if (cancelled.get() || coroutineContext[kotlinx.coroutines.Job]?.isActive == false)
+                    throw kotlinx.coroutines.CancellationException("request cancelled by its caller")
                 noteCronetFailure(e)
                 log("net: Chrome stack failed on ${current.substringBefore('?').takeLast(60)} (${e.javaClass.simpleName}: ${e.message?.take(60)}) — using OkHttp")
                 null
