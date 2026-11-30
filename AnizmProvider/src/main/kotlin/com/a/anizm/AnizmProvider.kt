@@ -901,7 +901,10 @@ class AnizmProvider(internal val settings: AnizmSettings) : MainAPI() {
             // shows the poster instead of a stretched wide strip. v41's Kitsu/AniList lookups did the opposite.
             // v59: on TV the header is a wide strip, where the poster was the stretched one: art.backdrop there.
             this.backgroundPosterUrl = heroBanner ?: art?.backdrop
-            this.logoUrl = art?.logo
+            // v63: no logoUrl. On the box (CloudStream 4.9.1-PRE, Android 9) the TV home header hid the
+            // title for the logo and then never drew it, so the banner had no name at all; StreamPlay's
+            // TMDB logos showed in the same place, and no difference was found (same host, format, size,
+            // no headers). The text title is shown instead. AnizmArt still picks a logo, for later.
             this.engName = eng
             this.japName = jap
             this.synonyms = syns

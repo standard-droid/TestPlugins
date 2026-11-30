@@ -246,7 +246,7 @@ class AnizmSettings(internal val prefs: SharedPreferences) {
             note("Saved data: file sizes, where each player id points, which player pages never worked and the TV artwork found per anime. It only saves requests; clearing it is always safe.")
 
             header("Artwork (TV)")
-            val artBox = check("Wide backgrounds and title logos on the TV home screen", settings.tvArtwork)
+            val artBox = check("Wide backgrounds on the TV home screen", settings.tvArtwork)
             note("Only in CloudStream's TV and emulator layouts, for anime the site has no wide image for (featured ones use the site's). From TMDB when a key is set below, otherwise from ani.zip (TVDB art, about half the anime). Looked up once per anime and kept on this device.")
             val tmdbRow = LinearLayout(context).apply {
                 orientation = LinearLayout.HORIZONTAL
@@ -358,7 +358,7 @@ class AnizmSettings(internal val prefs: SharedPreferences) {
     /** v48: translator, encoder and uploader in each source's name. */
     val showCredits get() = prefs.getBoolean("show_credits", true)
     val driveOriginal get() = prefs.getBoolean("drive_original", true)
-    /** v59: wide backdrops and title logos for CloudStream's TV home header (AnizmArtwork.kt). */
+    /** v59: wide backdrops for CloudStream's TV home header (AnizmArtwork.kt); v63: no title logos. */
     val tvArtwork get() = prefs.getBoolean("tv_artwork", true)
     /** v59: the user's TMDB v3 API key or v4 read token; null when unset or clearly not one. */
     val tmdbKey: String? get() = prefs.getString("tmdb_key", null)?.trim()?.takeIf { tmdbKeyRe.matches(it) }
