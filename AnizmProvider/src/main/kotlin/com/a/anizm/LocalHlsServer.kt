@@ -368,6 +368,7 @@ internal class LocalHlsServer(
                     // v40: one retry on a network error or a 5xx/429 from the CDN, so a single hiccup
                     // doesn't reach the player as a failed segment.
                     var r: NiceResponse? = null
+                    val asked = System.currentTimeMillis()
                     for (attempt in 0 until 3) {
                         val fetchUrl = rn?.locate(segUrl) ?: segUrl
                         r = try { kotlinx.coroutines.runBlocking { kotlinx.coroutines.withTimeoutOrNull(segmentStartTimeoutMs) { app.get(fetchUrl, headers = rn?.relayHeaders ?: entry.headers, timeout = 0L) } } } catch (e: Exception) { null }
@@ -408,12 +409,20 @@ internal class LocalHlsServer(
                             stall.get()?.cancel(false) // once: the thread ends on the closed sockets
                         }
                     }, 5, 5, java.util.concurrent.TimeUnit.SECONDS))
+                    val firstByte = System.currentTimeMillis() - asked
+                    var readMs = 0L; var got = 0L; var finished = false
+                    segmentSpeed.start()
+                    fun timedRead(b: ByteArray): Int {
+                        val t = System.currentTimeMillis(); val n = src.read(b); readMs += System.currentTimeMillis() - t
+                        if (n > 0) got += n
+                        return n
+                    }
                     try {
                         val headBuf = java.io.ByteArrayOutputStream()
                         val buf = ByteArray(65_536)
                         var start: Int? = null
                         while (headBuf.size() < 262_144) {
-                            val n = src.read(buf); if (n < 0) break
+                            val n = timedRead(buf); if (n < 0) break
                             progress.set(System.currentTimeMillis())
                             headBuf.write(buf, 0, n)
                             if (headBuf.size() >= 1_024) { start = Hls.findMediaStart(headBuf.toByteArray()); if (start != null) break }
@@ -431,10 +440,14 @@ internal class LocalHlsServer(
                         }
                         if (method != "HEAD") {
                             send(head, at, head.size - at)
-                            while (true) { val n = src.read(buf); if (n < 0) break; progress.set(System.currentTimeMillis()); send(buf, 0, n) }
+                            while (true) { val n = timedRead(buf); if (n < 0) break; progress.set(System.currentTimeMillis()); send(buf, 0, n) }
                         }
                         out.flush()
-                    } finally { stall.get()?.cancel(false); r.closeQuietly() }
+                        finished = true
+                    } finally {
+                        stall.get()?.cancel(false); r.closeQuietly()
+                        if (finished) segmentSpeed.end(got, readMs, firstByte) else segmentSpeed.abandon()
+                    }
                     return
                 }
                 // v33: VOD playlists (ENDLIST) don't change, so the copy the sniff page fetched
@@ -524,19 +537,29 @@ internal class LocalHlsServer(
                     stall.get()?.cancel(false)
                 }
             }, 5, 5, java.util.concurrent.TimeUnit.SECONDS))
+            // v65: speed counted in 4 MB stretches (a file connection lasts the whole episode), and only
+            // the time waiting on the host: while the player's buffer is full this loop waits on the write.
+            var readMs = 0L; var got = 0L
+            fileSpeed.start()
             try {
                 out.write(head.toString().toByteArray(iso))
                 if (method != "HEAD") {
                     out.write(first)
                     val buf = ByteArray(65_536)
                     while (true) {
+                        val t = System.currentTimeMillis()
                         val n = body.read(buf); if (n < 0) break
+                        readMs += System.currentTimeMillis() - t; got += n
+                        if (got >= 4_194_304) { fileSpeed.end(got, readMs, 0); fileSpeed.start(); got = 0; readMs = 0 }
                         writeSince.set(System.currentTimeMillis()); out.write(buf, 0, n); writeSince.set(0L)
                         progress.set(System.currentTimeMillis())
                     }
                 }
                 out.flush()
-            } finally { stall.get()?.cancel(false); r.closeQuietly() }
+            } finally {
+                stall.get()?.cancel(false); r.closeQuietly()
+                if (got > 0) fileSpeed.end(got, readMs, 0) else fileSpeed.abandon()
+            }
             return
         }
     }
@@ -557,6 +580,42 @@ internal class LocalHlsServer(
     // MB that ExoPlayer reads straight through; a progressive file is read only as its buffer drains.
     private val playerWriteTimeoutMs = 20_000L
     private val fileWriteTimeoutMs = 120_000L
+    /**
+     * v65: how fast the hosts send, for the log. Only the time spent waiting in read() on the host's
+     * answer counts (not the time the player took to take it), so it measures the host and the
+     * network, not the player. One summary per kind every 30 s of activity:
+     *   "speed: proxied segments, last 31 s: 7 done, 14.2 MB, host 412 KB/s (each 180–650), first byte avg 320 ms, up to 2 at once"
+     * The video needs roughly its size / its length: a 630 MB, 24-minute episode about 440 KB/s.
+     */
+    private class Speedometer(private val label: String, private val log: (String) -> Unit) {
+        private var since = 0L; private var done = 0; private var bytes = 0L; private var readMs = 0L
+        private var firstByteMs = 0L; private var minKBs = Long.MAX_VALUE; private var maxKBs = 0L
+        private var active = 0; private var maxActive = 0
+        private var lastEnd = 0L
+        @Synchronized fun start() {
+            val now = System.currentTimeMillis()
+            // A new window after 30 s with nothing running (pause, menus), so the idle time isn't averaged in.
+            if (since == 0L || (active == 0 && now - lastEnd > 30_000L)) {
+                since = now; done = 0; bytes = 0; readMs = 0; firstByteMs = 0; minKBs = Long.MAX_VALUE; maxKBs = 0; maxActive = 0
+            }
+            active++; if (active > maxActive) maxActive = active
+        }
+        @Synchronized fun end(b: Long, readTimeMs: Long, firstByte: Long) {
+            active--; done++; bytes += b; readMs += readTimeMs; firstByteMs += firstByte; lastEnd = System.currentTimeMillis()
+            if (b > 256_000 && readTimeMs > 0) { val k = b * 1000 / 1024 / readTimeMs; minKBs = minOf(minKBs, k); maxKBs = maxOf(maxKBs, k) }
+            val now = System.currentTimeMillis()
+            if (now - since < 30_000L) return
+            val kbs = if (readMs > 0) bytes * 1000 / 1024 / readMs else 0
+            log("speed: $label, last ${(now - since) / 1000} s: $done done, ${"%.1f".format(java.util.Locale.US, bytes / 1_048_576.0)} MB, " +
+                "host $kbs KB/s" + (if (maxKBs > 0) " (each $minKBs–$maxKBs)" else "") +
+                (if (firstByteMs > 0) ", first byte avg ${firstByteMs / done} ms" else "") + ", up to $maxActive at once")
+            since = now; done = 0; bytes = 0; readMs = 0; firstByteMs = 0; minKBs = Long.MAX_VALUE; maxKBs = 0; maxActive = active
+        }
+        @Synchronized fun abandon() { active--; lastEnd = System.currentTimeMillis() }
+    }
+    private val segmentSpeed = Speedometer("proxied segments", log)
+    private val fileSpeed = Speedometer("drive file", log)
+
     private val stallWatch = java.util.concurrent.ScheduledThreadPoolExecutor(1) { r -> Thread(r, "anizm-hls-stall").apply { isDaemon = true } }
         .apply { removeOnCancelPolicy = true }
 
