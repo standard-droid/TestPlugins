@@ -1688,7 +1688,7 @@ class AnizmProvider(internal val settings: AnizmSettings) : MainAPI() {
     internal val tokenQueryRe = Regex("""(?:^|&)(k=[^&]+&kx=\d+)""")
 
     // ── HLS helpers ──────────────────────────────────────────────────────────
-    // The parsing itself is in Hls.kt (no Android or network), which tools/check-hls.sh tests.
+    // The parsing itself is in Hls.kt (no Android or network), which tools/check-units.sh tests.
     internal fun parseVariants(master: String, masterUrl: String): List<Variant> = Hls.parseVariants(master, masterUrl)
 
     // ── Sizes and timestamp joins (v48) ──────────────────────────────────────
