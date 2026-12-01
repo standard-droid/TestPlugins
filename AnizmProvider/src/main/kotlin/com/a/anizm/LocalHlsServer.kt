@@ -315,7 +315,7 @@ internal class LocalHlsServer(
                         sock.getOutputStream().write("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray(Charsets.ISO_8859_1))
                         return
                     }
-                    serveFile(src, method, range, sock.getOutputStream())
+                    serveFile(src, method, range, sock)
                     return
                 }
                 val isSeg = target.startsWith("/seg/")
@@ -386,13 +386,28 @@ internal class LocalHlsServer(
                         reply(502, "Bad Gateway", ByteArray(0), "text/plain"); return
                     }
                     val progress = java.util.concurrent.atomic.AtomicLong(System.currentTimeMillis())
+                    // v64: when the last write to the player started (0 = not writing). A player that drops a
+                    // connection without closing it (seen with CloudStream's Cronet source after seeks) leaves
+                    // the write blocked for ever: sockets have no write timeout. Box, 2026-12-01: all 16
+                    // connection threads were stuck in socketWrite, so every new request was refused and
+                    // Aincrad and Drive Original both buffered without end. The watchdog only closed the
+                    // host's side, which doesn't free a thread stuck on the player's side.
+                    val writeSince = java.util.concurrent.atomic.AtomicLong(0L)
                     val live: NiceResponse = r
-                    val stall = stallWatch.scheduleWithFixedDelay({
-                        if (System.currentTimeMillis() - progress.get() > segmentStallTimeoutMs) {
-                            log("hls-proxy: segment ${segUrl.substringBefore('?').takeLast(50)} stalled, closing it")
-                            live.closeQuietly()
+                    val stall = java.util.concurrent.atomic.AtomicReference<java.util.concurrent.ScheduledFuture<*>?>(null)
+                    stall.set(stallWatch.scheduleWithFixedDelay({
+                        val now = System.currentTimeMillis(); val w = writeSince.get()
+                        val why = when {
+                            w > 0 && now - w > playerWriteTimeoutMs -> "the player stopped reading"
+                            w == 0L && now - progress.get() > segmentStallTimeoutMs -> "the host stopped sending"
+                            else -> null
                         }
-                    }, 5, 5, java.util.concurrent.TimeUnit.SECONDS)
+                        if (why != null) {
+                            log("hls-proxy: segment ${segUrl.substringBefore('?').takeLast(50)}: $why, closing it")
+                            live.closeQuietly(); try { sock.close() } catch (_: Exception) {}
+                            stall.get()?.cancel(false) // once: the thread ends on the closed sockets
+                        }
+                    }, 5, 5, java.util.concurrent.TimeUnit.SECONDS))
                     try {
                         val headBuf = java.io.ByteArrayOutputStream()
                         val buf = ByteArray(65_536)
@@ -411,12 +426,15 @@ internal class LocalHlsServer(
                         val lengthHeader = if (total > at) "Content-Length: ${total - at}\r\n" else ""
                         out.write(("HTTP/1.1 200 OK\r\nContent-Type: $type\r\n$lengthHeader" +
                             "Cache-Control: no-store\r\nConnection: close\r\n\r\n").toByteArray(Charsets.ISO_8859_1))
+                        fun send(b: ByteArray, off: Int, len: Int) {
+                            writeSince.set(System.currentTimeMillis()); out.write(b, off, len); writeSince.set(0L)
+                        }
                         if (method != "HEAD") {
-                            out.write(head, at, head.size - at)
-                            while (true) { val n = src.read(buf); if (n < 0) break; progress.set(System.currentTimeMillis()); out.write(buf, 0, n) }
+                            send(head, at, head.size - at)
+                            while (true) { val n = src.read(buf); if (n < 0) break; progress.set(System.currentTimeMillis()); send(buf, 0, n) }
                         }
                         out.flush()
-                    } finally { stall.cancel(false); r.closeQuietly() }
+                    } finally { stall.get()?.cancel(false); r.closeQuietly() }
                     return
                 }
                 // v33: VOD playlists (ENDLIST) don't change, so the copy the sniff page fetched
@@ -442,7 +460,8 @@ internal class LocalHlsServer(
     }
 
     /** v57: one player request for a [FileSource], passed on to the host and its answer streamed back. */
-    private fun serveFile(src: FileSource, method: String, range: String?, out: java.io.OutputStream) {
+    private fun serveFile(src: FileSource, method: String, range: String?, sock: java.net.Socket) {
+        val out = sock.getOutputStream()
         val iso = Charsets.ISO_8859_1
         fun fail() { out.write("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray(iso)); out.flush() }
         // Upstream always ranged ("bytes=0-" when the player asked for the whole file): ranged reads are
@@ -485,15 +504,26 @@ internal class LocalHlsServer(
             }
             head.append("Content-Type: ${ct.ifEmpty { "application/octet-stream" }}\r\nAccept-Ranges: bytes\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n")
             if (!src.served) { src.served = true; log("drive-proxy: original file streaming (http ${r.code}, $ct, ${upRange ?: r.headers["Content-Length"] ?: "?"})") }
-            // Closed when the host sends nothing for segmentStallTimeoutMs; not while the player is
-            // simply not reading (its buffer is full), so a paused video keeps its connection.
+            // Closed when the host sends nothing for segmentStallTimeoutMs. While the player isn't reading
+            // (its buffer is full, or it is paused) the connection is kept, but v64: only for
+            // fileWriteTimeoutMs. A connection the player dropped without closing kept a thread for ever;
+            // a player that was only paused opens a new one (with a Range) when it resumes.
             val progress = java.util.concurrent.atomic.AtomicLong(System.currentTimeMillis())
-            val writing = java.util.concurrent.atomic.AtomicBoolean(false)
-            val stall = stallWatch.scheduleWithFixedDelay({
-                if (!writing.get() && System.currentTimeMillis() - progress.get() > segmentStallTimeoutMs) {
-                    log("drive-proxy: the host stopped sending, closing the connection"); r.closeQuietly()
+            val writeSince = java.util.concurrent.atomic.AtomicLong(0L)
+            val stall = java.util.concurrent.atomic.AtomicReference<java.util.concurrent.ScheduledFuture<*>?>(null)
+            stall.set(stallWatch.scheduleWithFixedDelay({
+                val now = System.currentTimeMillis(); val w = writeSince.get()
+                val why = when {
+                    w > 0 && now - w > fileWriteTimeoutMs -> "the player stopped reading"
+                    w == 0L && now - progress.get() > segmentStallTimeoutMs -> "the host stopped sending"
+                    else -> null
                 }
-            }, 5, 5, java.util.concurrent.TimeUnit.SECONDS)
+                if (why != null) {
+                    log("drive-proxy: $why, closing the connection")
+                    r.closeQuietly(); try { sock.close() } catch (_: Exception) {}
+                    stall.get()?.cancel(false)
+                }
+            }, 5, 5, java.util.concurrent.TimeUnit.SECONDS))
             try {
                 out.write(head.toString().toByteArray(iso))
                 if (method != "HEAD") {
@@ -501,12 +531,12 @@ internal class LocalHlsServer(
                     val buf = ByteArray(65_536)
                     while (true) {
                         val n = body.read(buf); if (n < 0) break
-                        writing.set(true); out.write(buf, 0, n); writing.set(false)
+                        writeSince.set(System.currentTimeMillis()); out.write(buf, 0, n); writeSince.set(0L)
                         progress.set(System.currentTimeMillis())
                     }
                 }
                 out.flush()
-            } finally { stall.cancel(false); r.closeQuietly() }
+            } finally { stall.get()?.cancel(false); r.closeQuietly() }
             return
         }
     }
@@ -523,6 +553,10 @@ internal class LocalHlsServer(
     // v49: limits for a segment fetched through /seg/ (see there).
     private val segmentStartTimeoutMs = 30_000L
     private val segmentStallTimeoutMs = 45_000L
+    // v64: how long a write to the player may block before its connection is closed. A segment is a few
+    // MB that ExoPlayer reads straight through; a progressive file is read only as its buffer drains.
+    private val playerWriteTimeoutMs = 20_000L
+    private val fileWriteTimeoutMs = 120_000L
     private val stallWatch = java.util.concurrent.ScheduledThreadPoolExecutor(1) { r -> Thread(r, "anizm-hls-stall").apply { isDaemon = true } }
         .apply { removeOnCancelPolicy = true }
 
