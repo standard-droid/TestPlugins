@@ -9,7 +9,7 @@ internal data class Variant(val height: Int, val bandwidth: Long?, val url: Stri
 
 /**
  * Playlist and MPEG-TS reading with no network, Android or CloudStream dependency, so
- * AnizmProvider/tools/check-hls.sh can test it with a plain kotlinc.
+ * AnizmProvider/tools/check-units.sh can test it with a plain kotlinc.
  */
 internal object Hls {
     private val resAttrRe = Regex("""RESOLUTION=\d+x(\d+)""")
