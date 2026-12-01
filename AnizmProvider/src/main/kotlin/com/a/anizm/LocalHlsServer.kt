@@ -452,15 +452,52 @@ internal class LocalHlsServer(
                         if (at > 0 && !loggedStrip) { loggedStrip = true; log("hls-proxy: segments carry a ${at}-byte disguise (${head.take(4).joinToString("") { "%02x".format(it) }}…), stripping it") }
                         val type = if (head.size > at && head[at] == 0x47.toByte()) "video/mp2t" else "video/mp4"
                         val total = try { r.okhttpResponse.body?.contentLength() ?: -1L } catch (_: Exception) { -1L }
-                        val lengthHeader = if (total > at) "Content-Length: ${total - at}\r\n" else ""
-                        out.write(("HTTP/1.1 200 OK\r\nContent-Type: $type\r\n$lengthHeader" +
-                            "Cache-Control: no-store\r\nConnection: close\r\n\r\n").toByteArray(Charsets.ISO_8859_1))
                         fun send(b: ByteArray, off: Int, len: Int) {
                             writeSince.set(System.currentTimeMillis()); out.write(b, off, len); writeSince.set(0L)
                         }
+                        // v67: partial requests. ExoPlayer reads a segment whole, but Android's media reader
+                        // (CloudStream's seek-bar preview uses it) jumps around with "Range: bytes=N-"; given
+                        // the whole segment from byte 0 instead, it read the wrong bytes and gave up ("Unable
+                        // to instantiate an extractor", box 2026-12-02), so no thumbnail was ever made.
+                        // The range counts in the stripped body (what the client sees). When the host gives
+                        // no length, the segment (a few MB) is read here first so its size is known.
+                        var full = if (total > at) total - at else -1L
+                        var buffered: ByteArray? = null
+                        if (range != null && full < 0 && method != "HEAD") {
+                            val all = java.io.ByteArrayOutputStream()
+                            all.write(head, at, head.size - at)
+                            while (all.size() < 32 * 1_048_576) { val n = timedRead(buf); if (n < 0) break; progress.set(System.currentTimeMillis()); all.write(buf, 0, n) }
+                            buffered = all.toByteArray(); full = buffered.size.toLong()
+                        }
+                        val want = byteRange(range, full)
+                        if (want != null && want.isEmpty()) {
+                            out.write(("HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */$full\r\nContent-Length: 0\r\n" +
+                                "Connection: close\r\n\r\n").toByteArray(Charsets.ISO_8859_1))
+                            out.flush(); finished = true; return
+                        }
+                        val status = if (want != null) "206 Partial Content" else "200 OK"
+                        val lengthHeader = when {
+                            want != null -> "Content-Length: ${want.last - want.first + 1}\r\nContent-Range: bytes ${want.first}-${want.last}/$full\r\n"
+                            full >= 0 -> "Content-Length: $full\r\n"
+                            else -> ""
+                        }
+                        out.write(("HTTP/1.1 $status\r\nContent-Type: $type\r\n$lengthHeader" + (if (full >= 0) "Accept-Ranges: bytes\r\n" else "") +
+                            "Cache-Control: no-store\r\nConnection: close\r\n\r\n").toByteArray(Charsets.ISO_8859_1))
                         if (method != "HEAD") {
-                            send(head, at, head.size - at)
-                            while (true) { val n = timedRead(buf); if (n < 0) break; progress.set(System.currentTimeMillis()); send(buf, 0, n) }
+                            // pos = how far into the stripped body this chunk starts; only the asked-for bytes go out.
+                            var pos = 0L
+                            fun emit(b: ByteArray, off: Int, len: Int): Boolean {
+                                if (want == null) { send(b, off, len); return true }
+                                val from = maxOf(pos, want.first); val to = minOf(pos + len - 1, want.last)
+                                if (from <= to) send(b, off + (from - pos).toInt(), (to - from + 1).toInt())
+                                pos += len
+                                return pos <= want.last
+                            }
+                            val pre = buffered
+                            if (pre != null) emit(pre, 0, pre.size)
+                            else if (emit(head, at, head.size - at)) {
+                                while (true) { val n = timedRead(buf); if (n < 0) break; progress.set(System.currentTimeMillis()); if (!emit(buf, 0, n)) break }
+                            }
                         }
                         out.flush()
                         finished = true

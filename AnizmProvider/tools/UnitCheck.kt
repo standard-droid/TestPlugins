@@ -9,6 +9,7 @@ import com.a.anizm.Hls
 import com.a.anizm.onDomain
 import com.a.anizm.sameHost
 import com.a.anizm.withParams
+import com.a.anizm.byteRange
 import com.a.anizm.redactForLog
 import com.a.anizm.headersForLog
 import com.a.anizm.CastingLoad
@@ -245,6 +246,14 @@ fun main() {
         AnizmParser.playerUrl("""{"success":true,"url":"/player/5","playerOrigin":"https://p.example"}""", "https://anizm.net"))
     check("player url: success false → none", AnizmParser.playerUrl("""{"success":false,"url":"/player/5"}""", "https://anizm.net") == null)
     check("video info: uploader as a plain name", AnizmParser.videoInfo("""{"translator":"LeoSubs","uploader":"leosubs1"}""")?.uploader == "leosubs1")
+
+    section("Byte ranges (proxied segments, v67)")
+    check("open-ended", byteRange("bytes=100-", 1000) == 100L..999L, byteRange("bytes=100-", 1000))
+    check("closed, capped at the end", byteRange("bytes=100-199", 1000) == 100L..199L && byteRange("bytes=900-5000", 1000) == 900L..999L)
+    check("suffix", byteRange("bytes=-50", 1000) == 950L..999L && byteRange("bytes=-5000", 1000) == 0L..999L)
+    check("past the end is empty (416)", byteRange("bytes=1000-", 1000)?.isEmpty() == true)
+    check("unusable → whole body", byteRange(null, 1000) == null && byteRange("bytes=0-1,5-9", 1000) == null &&
+        byteRange("bytes=100-", -1) == null && byteRange("items=1-2", 1000) == null && byteRange("bytes=9-3", 1000) == null)
 
     section("Addresses")
     check("the site itself", onDomain("anizm.net", "anizm.net") && onDomain("www.anizm.net", "anizm.net"))

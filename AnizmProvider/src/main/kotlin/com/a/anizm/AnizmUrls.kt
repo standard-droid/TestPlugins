@@ -48,3 +48,25 @@ internal fun headersForLog(h: Map<String, String>): String = h.entries.joinToStr
         else -> "$k=${v.take(60)}"
     }
 }
+
+/**
+ * v67: the bytes an HTTP "Range: bytes=…" header asks for in a body of [total] bytes, as an
+ * inclusive range; null when there is no usable single range (no header, several ranges, unknown
+ * size), so the whole body is sent. An empty range (start past the end) means 416.
+ * "bytes=100-" → 100..total-1, "bytes=100-199" → 100..199 (capped at the end), "bytes=-50" → the last 50.
+ */
+internal fun byteRange(header: String?, total: Long): LongRange? {
+    if (header == null || total <= 0) return null
+    val spec = header.trim().removePrefix("bytes=").trim()
+    if (spec == header.trim() || ',' in spec) return null
+    val a = spec.substringBefore('-').trim(); val b = spec.substringAfter('-', "").trim()
+    return when {
+        a.isEmpty() -> b.toLongOrNull()?.takeIf { it > 0 }?.let { n -> maxOf(0, total - n)..(total - 1) }
+        else -> {
+            val start = a.toLongOrNull() ?: return null
+            if (start >= total) return LongRange.EMPTY
+            val end = if (b.isEmpty()) total - 1 else (b.toLongOrNull() ?: return null).coerceAtMost(total - 1)
+            if (end < start) null else start..end
+        }
+    }
+}
