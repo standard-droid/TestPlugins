@@ -271,20 +271,31 @@ internal class LocalHlsServer(
     // Pooled threads: idle ones are reused and dropped after 60 s. v48: at most 16 at once (it was
     // unbounded); a player asks for a handful of things at a time, and a request beyond that is refused
     // rather than left to pile up threads on a TV box.
-    private val pool = java.util.concurrent.ThreadPoolExecutor(0, 16, 60L, java.util.concurrent.TimeUnit.SECONDS,
+    // v66: 48. CloudStream's seek-bar preview opens ~15–30 connections at once across the episode (and
+    // drops them without closing; v64 frees those after 20 s), so with 16 it took every slot and the
+    // player's own requests were refused (box, 2026-12-02, emulator layout, previews on).
+    private val maxConnections = 48
+    private val pool = java.util.concurrent.ThreadPoolExecutor(0, maxConnections, 60L, java.util.concurrent.TimeUnit.SECONDS,
         java.util.concurrent.SynchronousQueue()) { r -> Thread(r, "anizm-hls-conn").apply { isDaemon = true } }
+    @Volatile private var lastRefusedLog = 0L
+    private val seenAgents: MutableSet<String> = java.util.Collections.newSetFromMap(java.util.concurrent.ConcurrentHashMap<String, Boolean>())
     // A VOD playlist never changes, so it is rewritten once per entry.
     private val rewritten = java.util.concurrent.ConcurrentHashMap<String, ByteArray>() // key -> body
 
     @Synchronized private fun ensureStarted(): Int? {
         socket?.takeIf { !it.isClosed }?.let { return it.localPort }
         return try {
-            val ss = java.net.ServerSocket(0, 16, java.net.InetAddress.getByName("127.0.0.1"))
+            val ss = java.net.ServerSocket(0, maxConnections, java.net.InetAddress.getByName("127.0.0.1"))
             socket = ss
             Thread({
                 while (!ss.isClosed) {
                     val c = try { ss.accept() } catch (_: Exception) { break }
-                    try { pool.execute { handle(c) } } catch (_: Exception) { try { c.close() } catch (_: Exception) {} }
+                    try { pool.execute { handle(c) } } catch (_: Exception) {
+                        // v66: said once a minute; it used to be silent, so a full pool looked like a slow host.
+                        val now = System.currentTimeMillis()
+                        if (now - lastRefusedLog > 60_000L) { lastRefusedLog = now; log("hls-proxy: all $maxConnections connections busy, refused a request") }
+                        try { c.close() } catch (_: Exception) {}
+                    }
                 }
             }, "anizm-hls").apply { isDaemon = true }.start()
             log("hls-proxy: listening on 127.0.0.1:${ss.localPort}")
@@ -302,9 +313,18 @@ internal class LocalHlsServer(
                 val input = sock.getInputStream().bufferedReader(Charsets.ISO_8859_1)
                 val requestLine = input.readLine() ?: return
                 var range: String? = null
+                var agent = ""
                 while (true) {
                     val l = input.readLine() ?: break; if (l.isEmpty()) break
                     if (l.startsWith("range:", ignoreCase = true)) range = l.substringAfter(':').trim()
+                    else if (l.startsWith("user-agent:", ignoreCase = true)) agent = l.substringAfter(':').trim()
+                }
+                // v66: which programs use the proxy (the player, the seek-bar preview…), once each, so a
+                // later version can tell them apart if the preview ever crowds the player out again.
+                val agentKey = agent.take(80).ifEmpty { "(none)" }
+                if (seenAgents.size < 20 && seenAgents.add(agentKey)) {
+                    val kind = "/" + requestLine.split(' ').getOrNull(1).orEmpty().trimStart('/').substringBefore('/') // /hls, /seg or /file
+                    log("hls-proxy: new client '$agentKey' (first request: $kind)")
                 }
                 val parts = requestLine.split(' ')
                 val method = parts.getOrNull(0) ?: ""
