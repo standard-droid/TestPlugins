@@ -355,7 +355,10 @@ class AnizmProvider(internal val settings: AnizmSettings) : MainAPI() {
     }
     internal val artMisses by lazy { PersistentCache(settings.prefs, "art_miss", 500, 3L * 24 * 60 * 60 * 1000) }
     internal val artLocks = java.util.concurrent.ConcurrentHashMap<String, Mutex>()
-    internal fun clearArtwork() { artStore.clear(); artMisses.clear() }
+    // v68: no lookups until then, after one timed out or found nothing because a service didn't answer
+    // (see AnizmArtwork.artwork); otherwise every anime opened during an outage waited the full 7 s.
+    @Volatile internal var artOffUntil = 0L
+    internal fun clearArtwork() { artStore.clear(); artMisses.clear(); artOffUntil = 0L }
     // Who made a source (translator, encoder, uploader), by player id; see fetchVideoInfo.
     internal val videoCredits = TtlCache<String, String>(600, cacheTtlMs)
 
