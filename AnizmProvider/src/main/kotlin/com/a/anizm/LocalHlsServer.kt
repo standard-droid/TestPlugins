@@ -463,11 +463,22 @@ internal class LocalHlsServer(
                         // no length, the segment (a few MB) is read here first so its size is known.
                         var full = if (total > at) total - at else -1L
                         var buffered: ByteArray? = null
-                        if (range != null && full < 0 && method != "HEAD") {
-                            val all = java.io.ByteArrayOutputStream()
-                            all.write(head, at, head.size - at)
-                            while (all.size() < 32 * 1_048_576) { val n = timedRead(buf); if (n < 0) break; progress.set(System.currentTimeMillis()); all.write(buf, 0, n) }
-                            buffered = all.toByteArray(); full = buffered.size.toLong()
+                        var bufferedAll = false
+                        // v68: at most 2 of these at once (rangeBuffers), rangeBufferCap each. The seek-bar
+                        // preview sends ~30 ranged requests at once; v67 could hold 32 MB for each of them.
+                        // Without a slot, or for a segment bigger than the cap, the range is ignored and the
+                        // whole segment is sent, as before v67.
+                        if (range != null && full < 0 && method != "HEAD" && rangeBuffers.tryAcquire()) {
+                            try {
+                                val all = java.io.ByteArrayOutputStream()
+                                all.write(head, at, head.size - at)
+                                while (all.size() < rangeBufferCap) {
+                                    val n = timedRead(buf); if (n < 0) { bufferedAll = true; break }
+                                    progress.set(System.currentTimeMillis()); all.write(buf, 0, n)
+                                }
+                                buffered = all.toByteArray()
+                                if (bufferedAll) full = buffered.size.toLong()
+                            } finally { rangeBuffers.release() }
                         }
                         val want = byteRange(range, full)
                         if (want != null && want.isEmpty()) {
@@ -494,8 +505,9 @@ internal class LocalHlsServer(
                                 return pos <= want.last
                             }
                             val pre = buffered
-                            if (pre != null) emit(pre, 0, pre.size)
-                            else if (emit(head, at, head.size - at)) {
+                            // Buffered and complete: only that. Buffered but over the cap: that, then the rest.
+                            val more = if (pre != null) emit(pre, 0, pre.size) && !bufferedAll else emit(head, at, head.size - at)
+                            if (more) {
                                 while (true) { val n = timedRead(buf); if (n < 0) break; progress.set(System.currentTimeMillis()); if (!emit(buf, 0, n)) break }
                             }
                         }
@@ -594,9 +606,15 @@ internal class LocalHlsServer(
                     stall.get()?.cancel(false)
                 }
             }, 5, 5, java.util.concurrent.TimeUnit.SECONDS))
-            // v65: speed counted in 4 MB stretches (a file connection lasts the whole episode), and only
-            // the time waiting on the host: while the player's buffer is full this loop waits on the write.
-            var readMs = 0L; var got = 0L
+            // v65: speed counted in 4 MB stretches (a file connection lasts the whole episode). v68: timed by
+            // the clock, and a stretch where handing the data to the player took over a fifth of the time is
+            // left out: while the player isn't reading, the host fills the socket buffer, and the reads after
+            // that return at once (v65 counted only read time and logged "89043 KB/s").
+            var got = 0L; var stretchStart = System.currentTimeMillis(); var writeMs = 0L
+            fun closeStretch() {
+                val wall = System.currentTimeMillis() - stretchStart
+                if (got > 0 && wall > 0 && writeMs * 5 <= wall) fileSpeed.end(got, wall, 0) else fileSpeed.abandon()
+            }
             fileSpeed.start()
             try {
                 out.write(head.toString().toByteArray(iso))
@@ -604,18 +622,19 @@ internal class LocalHlsServer(
                     out.write(first)
                     val buf = ByteArray(65_536)
                     while (true) {
-                        val t = System.currentTimeMillis()
                         val n = body.read(buf); if (n < 0) break
-                        readMs += System.currentTimeMillis() - t; got += n
-                        if (got >= 4_194_304) { fileSpeed.end(got, readMs, 0); fileSpeed.start(); got = 0; readMs = 0 }
-                        writeSince.set(System.currentTimeMillis()); out.write(buf, 0, n); writeSince.set(0L)
+                        got += n
+                        val w = System.currentTimeMillis()
+                        writeSince.set(w); out.write(buf, 0, n); writeSince.set(0L)
+                        writeMs += System.currentTimeMillis() - w
                         progress.set(System.currentTimeMillis())
+                        if (got >= 4_194_304) { closeStretch(); fileSpeed.start(); got = 0; writeMs = 0; stretchStart = System.currentTimeMillis() }
                     }
                 }
                 out.flush()
             } finally {
                 stall.get()?.cancel(false); r.closeQuietly()
-                if (got > 0) fileSpeed.end(got, readMs, 0) else fileSpeed.abandon()
+                closeStretch()
             }
             return
         }
@@ -637,6 +656,9 @@ internal class LocalHlsServer(
     // MB that ExoPlayer reads straight through; a progressive file is read only as its buffer drains.
     private val playerWriteTimeoutMs = 20_000L
     private val fileWriteTimeoutMs = 120_000L
+    // v68: ranged requests on segments of unknown length, buffered to learn their size (see the segment path).
+    private val rangeBuffers = java.util.concurrent.Semaphore(2)
+    private val rangeBufferCap = 8 * 1_048_576
     /**
      * v65: how fast the hosts send, for the log. Only the time spent waiting in read() on the host's
      * answer counts (not the time the player took to take it), so it measures the host and the

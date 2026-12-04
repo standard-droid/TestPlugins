@@ -61,11 +61,13 @@ internal suspend fun AnizmProvider.artwork(url: String, anime: AnizmParser.Anime
     fun saved(): AnizmArt.Art? = artStore.get(key)?.let { AnizmArt.decode(it) }
     saved()?.let { return it }
     if (artMisses.get(key) != null) return null
+    if (System.currentTimeMillis() < artOffUntil) return null
     if (artLocks.size > 40) artLocks.entries.removeAll { !it.value.isLocked }
     // CloudStream can load the same anime twice at once (header + details); one lookup serves both.
     return artLocks.getOrPut(key) { Mutex() }.withLock {
         saved()?.let { return@withLock it }
         if (artMisses.get(key) != null) return@withLock null
+        if (System.currentTimeMillis() < artOffUntil) return@withLock null
         val lookup = ArtLookup()
         // null = the whole lookup timed out: nothing is saved, the next load tries again.
         val art = withTimeoutOrNull(7_000L) { findArtwork(anime, english, lookup) }
@@ -74,7 +76,10 @@ internal suspend fun AnizmProvider.artwork(url: String, anime: AnizmParser.Anime
             !art.isEmpty -> artStore.put(key, AnizmArt.encode(art))
             lookup.answered -> artMisses.put(key, "1")
         }
-        log("artwork: '${anime.title}' → " + when {
+        // v68: a timeout, or nothing found because a service didn't answer: give the services 10 minutes.
+        val backOff = art == null || (art.isEmpty && !lookup.answered)
+        if (backOff) artOffUntil = System.currentTimeMillis() + artBackoffMs
+        log("artwork: '${anime.title}' → " + (if (backOff) "[no lookups for ${artBackoffMs / 60_000} min] " else "") + when {
             art == null -> "timed out"
             art.isEmpty -> "nothing" + (if (lookup.answered) "" else " (a service didn't answer, not saved)")
             else -> "backdrop ${art.backdrop?.substringAfter("//")?.substringBefore('/') ?: "none"}, logo ${if (art.logo != null) "yes" else "no"} (${lookup.via})"
@@ -90,6 +95,7 @@ internal class ArtLookup {
 }
 
 private const val TMDB = "https://api.themoviedb.org/3"
+private const val artBackoffMs = 10 * 60_000L
 
 /** A GET or POST to an artwork service: the text for 200, "" for 404 (an answer: not there), null otherwise. */
 private suspend fun AnizmProvider.artRequest(what: String, lookup: ArtLookup, call: suspend () -> com.lagradost.nicehttp.NiceResponse): String? = try {
